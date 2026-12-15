@@ -8,7 +8,7 @@ version = "0.3.1"
 description = "pySigma backend for Varpulis VPL: Sigma rules and correlation rules as detection streams"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Cyril Poder" }]
 keywords = ["sigma", "pysigma", "detection", "siem", "varpulis", "correlation"]
 classifiers = [
@@ -16,7 +16,7 @@ classifiers = [
     "Topic :: Security",
     "Intended Audience :: Information Technology",
 ]
-dependencies = ["pysigma>=1.0,<2.0"]
+dependencies = ["pysigma>=1.0,<3.0"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
