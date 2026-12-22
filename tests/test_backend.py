@@ -100,8 +100,8 @@ def test_pcre_only_constructs_are_refused_with_the_reason(pattern):
 
 
 def test_numbers_comparisons_null_and_existence():
-    assert where(rule("    sel:\n        EventID: 4688\n    condition: sel")) == "EventID == 4688"
-    assert where(rule("    sel:\n        Size|gte: 1000\n    condition: sel")) == "Size >= 1000"
+    assert where(rule("    sel:\n        EventID: 4688\n    condition: sel")) == "to_float(EventID) == 4688"
+    assert where(rule("    sel:\n        Size|gte: 1000\n    condition: sel")) == "to_float(Size) >= 1000"
     assert where(rule("    sel:\n        CommandLine: null\n    condition: sel")) == "is_null(CommandLine)"
     assert where(rule("    sel:\n        CommandLine|exists: true\n    condition: sel")) == (
         "not is_null(CommandLine)"
@@ -112,6 +112,45 @@ def test_numbers_comparisons_null_and_existence():
     )
 
 
+def test_a_number_is_found_as_a_number_and_as_a_text():
+    # `EventID` is 4688 for one shipper and "4688" for another, and rules write both too.
+    for value in ("EventID: 4688", "EventID: '4688'", "EventID|cased: '4688'"):
+        assert where(rule(f"    sel:\n        {value}\n    condition: sel")) == "to_float(EventID) == 4688"
+    # A text that no number is written as stays a text.
+    assert where(rule("    sel:\n        Code: '0x10'\n    condition: sel")) == "lower(Code) == '0x10'"
+    assert where(rule("    sel:\n        Code: '007'\n    condition: sel")) == "lower(Code) == '007'"
+    # The text 6.10 is not 6.1, and past 2^53 two numbers can be one float.
+    for value, text in (("6.1", "6.1"), ("'6.1'", "6.1"), ("'1234567890123456789'", "1234567890123456789")):
+        assert where(rule(f"    sel:\n        Id: {value}\n    condition: sel")) == f"Id in [{text}, '{text}']"
+
+
+def test_a_boolean_is_found_as_a_boolean_and_as_a_text():
+    # Sysmon logs `Signed` as the text "true", other logs have booleans, and rules write both.
+    for value in ("true", "'true'", "'True'"):
+        assert where(rule(f"    sel:\n        Signed: {value}\n    condition: sel")) == "lower(to_string(Signed)) == 'true'"
+
+
+def test_a_pattern_of_digits_reads_numbers():
+    assert where(rule("    sel:\n        Port|endswith: '443'\n    condition: sel")) == "ends_with(to_string(Port), '443')"
+    assert where(rule("    sel:\n        Status: '4?4'\n    condition: sel")) == "regex_match(to_string(Status), '(?s)^4.4$')"
+
+
+def test_a_list_of_values_is_one_test():
+    assert where(rule("    sel:\n        EventID: [4624, 4625]\n    condition: sel")) == "to_float(EventID) in [4624, 4625]"
+    assert where(rule("    sel:\n        User: [Admin, root]\n    condition: sel")) == "lower(User) in ['admin', 'root']"
+    assert where(rule("    sel:\n        Status: [Denied, 403]\n    filter:\n        User: x\n    condition: sel and not filter")) == (
+        "(lower(Status) == 'denied' or to_float(Status) == 403) and not lower(User) == 'x'"
+    )
+
+
+def test_a_long_list_is_an_or_of_groups():
+    # Each `or` of a chain is one level deeper, and the engine reads 256.
+    names = "".join(f"\n            - 'tool{i}*'" for i in range(300))
+    w = where(rule(f"    sel:\n        Image:{names}\n    condition: sel"))
+    assert w.count("starts_with(lower(Image), 'tool") == 300
+    assert max(group.count(" or ") for group in w.split(") or (")) == 15
+
+
 def test_cidr_expands_to_prefixes():
     assert where(
         rule(
@@ -119,6 +158,25 @@ def test_cidr_expands_to_prefixes():
             "category: network_connection\n    product: windows",
         )
     ) == "starts_with(lower(DestinationIp), '10.')"
+
+
+@pytest.mark.parametrize(
+    "value, either",
+    [
+        ("Ip|cidr: 10.8.0.0/15", "(starts_with(lower(Ip), '10.8.') or starts_with(lower(Ip), '10.9.'))"),
+        ("Ip|cidr: 10.8.0.6/31", "(lower(Ip) in ['10.8.0.6', '10.8.0.7'])"),
+        (
+            "Args|base64offset|contains: whoami",
+            "(contains(lower(Args), 'd2hvyw1p') or contains(lower(Args), 'dob2fta') or contains(lower(Args), '3ag9hbw'))",
+        ),
+    ],
+)
+def test_a_value_that_stands_for_several_is_an_or_between_parentheses(value, either):
+    detection = f"    sel:\n        {value}\n    port:\n        Port|gt: 1023\n    condition: "
+    port = "to_float(Port) > 1023"
+    assert where(rule(detection + "sel and port")) == f"{either} and {port}"
+    assert where(rule(detection + "sel or port")) == f"{either} or {port}"
+    assert where(rule(detection + "port and not sel")) == f"{port} and not {either}"
 
 
 def test_lists_conditions_and_filters():
@@ -149,6 +207,9 @@ def test_keyword_searches_need_the_field_that_holds_the_line():
         rule("    keywords:\n        - mimikatz\n        - 'sekurlsa::*'\n    condition: keywords"),
         keyword_field="message",
     ) == "contains(lower(message), 'mimikatz') or contains(lower(message), 'sekurlsa::')"
+    assert where(rule("    keywords:\n        '|re': 'fail(ed|ure)'\n    condition: keywords"), keyword_field="log-line") == (
+        "regex_match(`log-line`, 'fail(ed|ure)')"
+    )
 
 
 def test_a_field_name_that_is_not_an_identifier_goes_between_backticks():
@@ -157,6 +218,37 @@ def test_a_field_name_that_is_not_an_identifier_goes_between_backticks():
     # The alert's own names stay identifiers.
     assert "cs_uri_query: `cs-uri-query`" in program
     assert "c_ip: `c-ip`" in program
+
+
+@pytest.mark.parametrize("word", ["if", "then", "else", "not", "null", "true", "false"])
+def test_a_field_whose_name_is_a_word_of_the_language_goes_between_backticks(word):
+    program = convert(rule(f"    sel:\n        '{word}': x\n        a.{word}: y\n    condition: sel"))
+    assert f"    .where(lower(`{word}`) == 'x' and lower(a.`{word}`) == 'y')\n" in program
+    assert f"        `{word}`: `{word}`,\n" in program
+
+
+def test_what_an_alert_says_of_its_rule_keeps_its_name():
+    program = convert(rule("    sel:\n        level: x\n        cs-user: y\n        cs_user: z\n    condition: sel", "product: app"))
+    assert "level: 'medium'," in program
+    for line in ["level_2: level", "cs_user: `cs-user`", "cs_user_2: cs_user"]:
+        assert f"        {line}" in program
+
+
+def test_a_rule_with_several_conditions_is_one_stream():
+    program = convert(rule("    one:\n        Image: x\n    two:\n        Image: y\n    condition:\n        - one\n        - two and not one"))
+    assert "    .where((lower(Image) == 'x') or (lower(Image) == 'y' and not lower(Image) == 'x'))\n" in program
+    assert program.count("stream ") == 1
+
+
+@pytest.mark.parametrize("field, why", [("Image: '%tools%'", "%tools%"), ("Image: ['x', '%tools%']", "%tools%")])
+def test_a_placeholder_without_a_value_is_refused(field, why):
+    with pytest.raises(SigmaError, match=why):
+        convert(rule(f"    sel:\n        {field.replace(': ', '|expand: ', 1)}\n    condition: sel"))
+
+
+def test_a_part_of_a_timestamp_is_refused():
+    with pytest.raises(SigmaError, match="timestamp"):
+        convert(rule("    sel:\n        UtcTime|hour: 3\n    condition: sel"))
 
 
 def test_dots_can_be_one_flat_key():
@@ -200,10 +292,19 @@ def test_event_type_follows_the_log_source(logsource, event_type):
 def test_a_powershell_category_is_its_channel_and_event_id():
     assert where(
         rule("    sel:\n        ScriptBlockText|contains: x\n    condition: sel", "category: ps_script\n    product: windows")
-    ) == "EventID == 4104 and (contains(lower(ScriptBlockText), 'x'))"
+    ) == "to_float(EventID) == 4104 and (contains(lower(ScriptBlockText), 'x'))"
     assert where(
         rule("    sel:\n        Data|contains: x\n    condition: sel", "category: ps_classic_start\n    product: windows")
-    ) == "EventID == 400 and (contains(lower(Data), 'x'))"
+    ) == "to_float(EventID) == 400 and (contains(lower(Data), 'x'))"
+
+
+def test_rules_over_the_same_sysmon_events_read_them_as_one_stream():
+    logs = "category: registry_event\n    product: windows"
+    one, two = (rule(f"    sel:\n        Image: {x}\n    condition: sel", logs) for x in "xy")
+    program = convert(one + "---" + two.replace("Test rule", "Other rule").replace("0001", "0002"))
+    assert "stream WindowsRegistryEvent = merge(SysmonRegistryAddDel, SysmonRegistryValueSet, Sysmon14)\n" in program
+    assert "stream TestRule = WindowsRegistryEvent\n" in program
+    assert "stream OtherRule = WindowsRegistryEvent\n" in program
 
 
 def test_a_rule_over_several_sysmon_events_carries_the_context_of_each():

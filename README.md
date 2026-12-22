@@ -7,11 +7,12 @@ can run as it is: offline against a file of events with `varpulis simulate`, or
 on a NATS bus as a detect unit of [Vejas](https://vejas.dev).
 
 Correlation is the part worth looking at. Sigma's correlation rules
-(`temporal_ordered`, `temporal`, `event_count`, `value_count`) are converted by
+(`temporal_ordered`, `temporal`, `event_count`, `value_count`...) are converted by
 a handful of backends, each into a query over stored events that buckets
-time. Here it becomes what a streaming engine does natively: a `temporal_ordered` correlation is a sequence matched
-as events arrive, in the time the logs carry, and its state survives a restart
-when it runs in Vejas.
+time. Here they become what a streaming engine does natively: a `temporal_ordered`
+correlation is a sequence matched as events arrive, in the time the logs carry,
+and its state survives a restart when it runs in Vejas. Ten failed logons and
+then a success raise their alert at the success.
 
 ## Install and convert
 
@@ -24,23 +25,23 @@ sigma convert -t varpulis -f vejas rules/        # the same, bound to a NATS bus
 `pip install git+https://github.com/varpulis/pySigma-backend-varpulis` gives
 the latest commit instead of the release.
 
-The generated programs need a Varpulis engine with single-quoted raw strings,
-`regex_match` and backticked field names, which is `main` from 2026-09-23 on
-(`cargo install --git https://github.com/varpulis/varpulis varpulis-cli`).
-Counts that close on their log source's event time, and correlations over
-counts, need `main` from commit `cfe3a01` (2026-09-23 evening) on.
+The generated programs run on Varpulis `main`
+(`cargo install --git https://github.com/varpulis/varpulis varpulis-cli`) and on
+the releases after 0.11.0.
 
-On the 3 760 rules of the SigmaHQ repository (2026-09-22), all 3 760 convert
-with `-O keyword_field=message` and 3 653 without it (the 107 others are
-keyword searches, see below), and every generated program passes `varpulis
-check`, the engine's parser and semantic validator.
+Of the 3 760 rules of the SigmaHQ repository (2026-09-22), 3 651 convert as they
+are and 107 more, which are keyword searches, with `-O keyword_field=message`.
+The last two have a placeholder (`%known_cdcs%`), which takes its values from a
+processing pipeline. Every generated program passes `varpulis check`, the
+engine's parser and semantic validator, without a warning, and so does the
+program of all of them together.
 
 What the programs catch is tested as well. In [`bench/`](bench/), the 2 398
 Windows rules that convert run as one program over the 196 081 events of the
-MITRE ATT&CK Evaluations APT29 round (day 1). They raise 2 824 alerts from 81
+MITRE ATT&CK Evaluations APT29 round (day 1). They raise 2 834 alerts from 82
 rules, and for every rule these are the same events that an independent Sigma
-engine finds (pySigma's SQLite backend, the one Zircolite runs on). The run
-takes 23 s on one core of a laptop.
+engine finds (pySigma's SQLite backend, the one Zircolite runs on). In
+September the run took 23 s on one core of a laptop.
 
 ## What a rule becomes
 
@@ -99,6 +100,7 @@ correlation:
 stream LateralMovementOverSMBJudgedOnBehaviour = SmbConnection as a
     -> ServiceChild as b
     .within(2m)
+    .not(SmbConnection)
     .emit(
         rule: 'Lateral movement over SMB, judged on behaviour',
         level: 'critical',
@@ -108,6 +110,9 @@ stream LateralMovementOverSMBJudgedOnBehaviour = SmbConnection as a
         # ... and the other context fields of both events
     )
 ```
+
+The `.not()` ends a sequence when another SMB connection comes, so there is one
+alert, about the last connection before the process.
 
 Both files are in [`tests/rules`](tests/rules), and
 [`tests/test_on_varpulis.py`](tests/test_on_varpulis.py) runs them through the
@@ -123,16 +128,23 @@ copy, the correlation catches the renamed copy across the two hosts.
 | `cased` | the same without `lower()` |
 | wildcards inside a value | `regex_match(F, '(?is)^...$')` |
 | `re` (with `i`, `m`, `s`) | `regex_match(F, '(?i)...')` |
-| numbers, `gt`/`gte`/`lt`/`lte` | `F == 4625`, `F >= 1000` |
+| a number, or a text that writes one | `to_float(F) == 4625`: some shippers log `4625`, others `"4625"` |
+| `true`, `false` | `lower(to_string(F)) == 'true'`, for the boolean and for the text |
+| `gt`, `gte`, `lt`, `lte` | `to_float(F) >= 1000` |
+| a list of values | `lower(F) in ['a', 'b']`, `to_float(F) in [4624, 4625]` |
 | `null`, `exists` | `is_null(F)`, `not is_null(F)` |
-| `cidr` | prefix matches (`starts_with(lower(F), '10.')`) |
+| `cidr` | the prefixes of the network: `starts_with(lower(F), '10.')`, or an `or` of several |
 | `fieldref` (and with `startswith`, `endswith`, `contains`) | `F == G`, `contains(F, G)` |
 | a field name that is not an identifier (`cs-uri-query`) | `` `cs-uri-query` `` |
 | keywords (a value with no field), with `-O keyword_field=message` | `contains(lower(message), 'value')` |
-| `temporal_ordered` | a sequence `A as a -> B where g == a.g as b .within(T)` |
-| `temporal` | that sequence in every order of its rules, up to three; over three, the distinct rules seen per group in a window of the timespan (`merge(...).window(T).aggregate(rules: count_distinct(sigma_rule))`) |
-| `event_count`, `value_count` | `.partition_by(g).window(T).aggregate(n: count())`, or `count_distinct(field)` |
-| `value_sum`, `value_avg` | `sum(field)`, `avg(field)` |
+| `temporal_ordered` | a sequence `A as a -> B where g == a.g as b`, `.within(T)` |
+| `temporal` | a pattern `A as a and B as b within T partition by key`; with a `condition` on the number of rules (`gte: 2` of three), the distinct rules seen per group in a window of the timespan |
+| `event_count`, `value_count` | `.partition_by(key).window(T).aggregate(count: count())`, or `count_distinct(value)` |
+| `value_sum`, `value_avg`, `value_median`, `value_percentile` | the same with `sum(value)`, `avg(value)`, `median(value)`, `percentile(value, 0.95)` |
+| an `event_count` or a `value_count` of at least N that a `temporal_ordered` or a `temporal` refers to | a sequence of N events |
+| a `group-by` of several fields | `.select(key: [User, Host])`, then `.partition_by(key)` |
+| several rules in a count | `merge(A, B)`, each with its `aliases` |
+| `generate: true` | the rule is two streams: `NameEvents`, which correlations read, and `Name`, which raises its alerts |
 
 Values are written as single-quoted VPL strings, which are raw: a backslash
 is only a backslash, so `'\AppData\Local\Temp\'` goes through exactly as the
@@ -140,8 +152,12 @@ rule wrote it, and `''` stands for a quote.
 
 A condition on a field the event does not carry is false, and `not` of it is
 true, so `selection and not filter` keeps an event that lacks the filter's
-field. That is how Splunk and Elasticsearch behave too, which matters when you
-compare the alerts of a converted rule with the ones your SIEM raised.
+field. Look there first when a converted rule and your SIEM do not raise the same
+alerts.
+
+A number or a boolean is found whether the log writes it as such or as a text,
+and so is a pattern of digits (`|startswith: '46'` finds the number `4624`).
+Other patterns, and regular expressions, read texts.
 
 The event type comes from the log source. Windows categories take the names
 `varpulis simulate` gives Sysmon events (`SysmonProcessCreate`,
@@ -150,13 +166,53 @@ reads all of them: `registry_event` is events 12, 13 and 14, as in pySigma's
 Sysmon pipeline, so the rule reads
 `merge(SysmonRegistryAddDel, SysmonRegistryValueSet, Sysmon14)`. The
 PowerShell categories are one event of their channel: `ps_script` reads
-`WindowsPowershell` and tests `EventID == 4104`. Any other log source is its
+`WindowsPowershell` and tests its `EventID`, 4104. Any other log source is its
 product and service or category in CamelCase (`WindowsSecurity`,
 `LinuxProcessCreation`, `Proxy`). `-O event_type=MyEvents` forces one type for
 every rule.
 
 Every alert from a Windows log source says which machine it came from:
-`Computer`, or `Hostname`, whichever the event carries.
+`Computer`, or `Hostname`, whichever the event carries. A field with a name the
+alert has already (`level`, `rule`, `count`...) is numbered: `level_2`.
+
+## When a correlation alerts
+
+Everything is judged in the time the events carry.
+
+| Correlation | The alert comes | Its time | One burst gives |
+|---|---|---|---|
+| `temporal_ordered`, `temporal` | with the event that completes it | that event's | one alert |
+| a count (`event_count`, `value_count`, `value_sum`...), or a `temporal` with a `condition` on the number of its rules | when the window ends: with the next event of the log source past it, of any group | the last instant of the window | one alert per group and window |
+| a `temporal_ordered` or a `temporal` over an `event_count` or a `value_count` of at least N: ten failed logons, then a success | with the event that completes it: the success | that event's | one alert, for ten failures as for twenty |
+| the same over another count: a `value_sum`, a condition other than `gte` and `gt`, more than 100 events or 20 values | when the window of that count ends, or with the event if it comes after | the later of the two | one alert for each event of the other rules |
+
+- **A window belongs to a group.** It opens on the group's first event and holds
+  the timespan, so a burst that lasts past its end is counted in two parts. The
+  count that a sequence refers to (ten failures, then a success) has no such
+  limit: it is any ten events within the timespan.
+- **A window ends in the time of its log source**, which every event of that
+  source moves. A count over rules of several log sources tells its result once
+  each source it has heard from has gone past the end.
+- **There is no window without an event.** `lt: 3` holds for a group with one
+  or two events. A condition that never holds, such as `eq: 0`, is refused.
+- **An event without a value** (the field is missing, or null) for a field of
+  the `group-by` belongs to no group. Without a value for the field that a
+  correlation counts or sums, it is left out; sums, averages, medians and
+  percentiles read numbers, and texts that write one.
+- **Groups and counts of values** take each value as the log writes it: the
+  number `7` and the text `"7"` are two, and so are `Ana` and `ana`.
+- **A `temporal_ordered` starts from the last event of its first rule**: A, A, B
+  gives one alert. With three rules, A, B, A, B, C gives two, one for each A that
+  has its B.
+- **A `temporal` tells each closest group of its rules**: A, B gives one alert,
+  and A, B, A gives two, since the second A is close to the same B.
+- **An event that matches several rules** counts once in a count, can stand for
+  several rules of a `temporal`, and takes one step of a `temporal_ordered`. In a
+  `temporal` of three rules, each event that matches two of them gives an alert of
+  its own when the third comes.
+- **A count that is known when its window ends** is held against the first and
+  the last event it counts: `temporal_ordered` asks that the other event is not
+  before the first, and is within the timespan of the last.
 
 ## Options
 
@@ -180,23 +236,14 @@ Every alert from a Windows log source says which machine it came from:
 - **A dotted field name is a path**: `process.parent.name` reads nested
   objects. If your events carry flat keys with dots in them (Zeek's JSON
   writes `id.orig_h` that way), pass `-O dots=flat`.
-- **A correlation over a `temporal` of up to three rules**, which is one
-  sequence per order of its rules rather than one stream to read. A
-  correlation over any other correlation (a count, a `temporal_ordered`, a
-  `temporal` over more rules) is converted, and reads that correlation's
-  alerts.
-- **`value_percentile`, `value_median`**, timestamp-part modifiers.
-
-Three behaviours to know about. Count correlations, and `temporal` over more
-than three rules, use tumbling windows, the way the Splunk and Elasticsearch
-backends bucket time, so a burst that straddles a window boundary is counted
-in two halves. Such a window closes, and its alert goes out, on the next event
-of its log source past its end, whichever rule or group that event belongs
-to: a brute force counted per address fires even when the attacker got in and
-stopped (Varpulis `main` from `cfe3a01`; before, it waited for a later event
-of the same rule and group). Sequences (`temporal_ordered`, and `temporal` up
-to three rules) alert as their last event arrives. And a `temporal` sequence
-can alert twice when its events come in both orders (A, B, A).
+- **Placeholders** (`|expand`) that no processing pipeline gives a value to, and
+  parts of a timestamp (`|hour`, `|day`...).
+- **A correlation condition that combines rules** (`condition: a and not b`).
+  One on their number (`gte: 2`) converts.
+- **A `temporal_ordered` that asks for some of its rules only**, a rule named
+  twice in a count or in a `temporal`, and a condition that never holds.
+- **A field that a correlation does not have**: a correlation over another one
+  reads the fields of its `group-by`, and no others.
 
 Correlation rules may come in any order, a directory included: the backend
 converts every rule after the rules it refers to. (pySigma's own sort can
@@ -208,7 +255,7 @@ leave a correlation ahead of its rules, and every backend then fails with
 ```bash
 sigma convert -t varpulis my_rules/ > rules.vpl
 varpulis check rules.vpl
-varpulis simulate -p rules.vpl -e events.jsonl -w 1
+varpulis simulate -p rules.vpl -e events.jsonl
 ```
 
 Each JSON line is one event. Sysmon lines (`EventID` and `Channel`) are typed

@@ -23,7 +23,10 @@ INT = re.compile(r"^-?[0-9]{1,18}$")
 class TwoValued(sqliteBackend):
     """SQL's NOT of unknown (a comparison on a missing field) is unknown, which
     drops the event: `selection and not filter` would lose every event that
-    lacks the filter's field. Sigma, Splunk and Elasticsearch keep it."""
+    lacks the filter's field. Sigma keeps it."""
+
+    # SQL's `true` is the number 1; the logs write the text "true".
+    bool_values = {True: "'true'", False: "'false'"}
 
     def convert_condition_not(self, cond, state):
         out = super().convert_condition_not(cond, state)
@@ -51,7 +54,9 @@ for line in open(events_path):
     row = {}
     for key, value in json.loads(line).items():
         key = columns.setdefault(key.lower(), key)  # SQLite column names ignore case
-        if isinstance(value, str) and INT.match(value):
+        if isinstance(value, bool):
+            value = str(value).lower()
+        elif isinstance(value, str) and INT.match(value):
             value = int(value)
         elif isinstance(value, (list, dict)):
             value = json.dumps(value)

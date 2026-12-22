@@ -7,15 +7,17 @@ then checks every alert against an independent Sigma engine, event by event.
 
 ## Results
 
-Run on 2026-09-23 with SigmaHQ at `16eb587` (2026-09-22), Varpulis at `9e92c0b`
-and this backend at 0.2.0.
+The rules, the alerts and their comparison with the reference engine are those of a run
+of 2026-12-22, with Varpulis at `d30ce16` and this backend at 0.4.0. The time and the memory
+are those of a run of 2026-09-23, with Varpulis at `9e92c0b` and this backend at 0.2.0. Both
+runs convert SigmaHQ at `16eb587` (2026-09-22).
 
 | | |
 |---|---|
 | Rules | 2,410 |
 | Converted | 2,398. The other 12 are keyword searches (a value with no field), which need the name of the field that holds the log line (`-O keyword_field=`) |
 | Events | 196,081: Sysmon 143,884, Security 41,002, PowerShell 10,979, other channels 216 |
-| Alerts | 2,824, from 81 rules, tagged with 41 ATT&CK techniques (59 technique and sub-technique IDs) |
+| Alerts | 2,834, from 82 rules, tagged with 41 ATT&CK techniques (59 technique and sub-technique IDs) |
 | Same alerts as the reference engine | 2,396 rules of 2,396, on the same events |
 | Too large for SQLite | 2 rules exceed SQLite's expression depth. Varpulis runs them, and they match nothing in this data |
 | Time | 22.8 s on one core of an Intel i7-6920HQ (a 2016 laptop CPU, under WSL2), of which about 5 s is reading and parsing the 387 MB of JSON |
@@ -31,8 +33,8 @@ before it starts, so its 1.4 GB of memory is mostly the events; the 2,398 rules 
 The oracle is pySigma's own Sysmon and Windows log-source pipelines, plus pySigma's SQLite
 backend (the one [Zircolite](https://github.com/wagga40/Zircolite) is built on), run over the
 same events loaded into SQLite. It shares no code with this backend or with the engine,
-beyond the pySigma parser. Two settings make it follow the Sigma specification, and they
-are the only two:
+beyond pySigma itself (its parser, and its base class for text queries). Three settings make
+it follow the Sigma specification, and they are the only three:
 
 - The columns are declared `COLLATE NOCASE`, as Zircolite does. The SQLite backend writes a
   plain equality as `=`, and Sigma compares strings without regard to case. Without this,
@@ -40,7 +42,9 @@ are the only two:
   `ObjectName: 'servicesactive'` with events that write `0x1f3fff` and `ServicesActive`.
 - `not` is two-valued. In SQL, `NOT` of a comparison on a missing field is unknown, which
   drops the event, so `selection and not filter` would lose every event that lacks the
-  filter's field. Sigma keeps it, and so do Splunk and Elasticsearch.
+  filter's field. Sigma keeps it.
+- A boolean is compared as a text. SQL's `true` is the number 1, and Sysmon logs the text
+  `true`, so `Initiated: true` would find none of its events: ten alerts, on one rule.
 
 ## Routing the events
 
@@ -66,7 +70,7 @@ whose checksum it verifies. It prints the summary and writes the details to
 `work/results.json`. The last step exits non-zero if any rule's alerts differ from the
 oracle's.
 
-## The 81 rules that fired
+## The 82 rules that fired
 
 <details>
 <summary>By number of alerts</summary>
@@ -90,6 +94,7 @@ oracle's.
 | 10 | low | PUA - Sysinternal Tool Execution - Registry | T1588.002 |
 | 10 | medium | PUA - Sysinternals Tools Execution - Registry | T1588.002 |
 | 10 | low | PowerShell Module File Created |  |
+| 10 | medium | Uncommon Connection to Active Directory Web Services | T1087 |
 | 8 | medium | SCM Database Privileged Operation | T1548 |
 | 7 | medium | Elevated System Shell Spawned From Uncommon Parent Location | T1059 |
 | 6 | informational | Suspicious High IntegrityLevel Conhost Legacy Option | T1202 |
