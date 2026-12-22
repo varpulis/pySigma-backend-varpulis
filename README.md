@@ -40,8 +40,8 @@ What the programs catch is tested as well. In [`bench/`](bench/), the 2 398
 Windows rules that convert run as one program over the 196 081 events of the
 MITRE ATT&CK Evaluations APT29 round (day 1). They raise 2 834 alerts from 82
 rules, and for every rule these are the same events that an independent Sigma
-engine finds (pySigma's SQLite backend, the one Zircolite runs on). The run
-takes 23 s on one core of a laptop.
+engine finds (pySigma's SQLite backend, the one Zircolite runs on). In
+September the run took 23 s on one core of a laptop.
 
 ## What a rule becomes
 
@@ -190,6 +190,9 @@ Everything is judged in the time the events carry.
   the timespan, so a burst that lasts past its end is counted in two parts. The
   count that a sequence refers to (ten failures, then a success) has no such
   limit: it is any ten events within the timespan.
+- **A window ends in the time of its log source**, which every event of that
+  source moves. A count over rules of several log sources tells its result once
+  each source it has heard from has gone past the end.
 - **There is no window without an event.** `lt: 3` holds for a group with one
   or two events. A condition that never holds, such as `eq: 0`, is refused.
 - **An event without a value** (the field is missing, or null) for a field of

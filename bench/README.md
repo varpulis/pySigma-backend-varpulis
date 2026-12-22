@@ -7,8 +7,10 @@ then checks every alert against an independent Sigma engine, event by event.
 
 ## Results
 
-Run on 2026-09-23 with SigmaHQ at `16eb587` (2026-09-22), Varpulis at `9e92c0b`
-and this backend at 0.2.0.
+The rules, the alerts and their comparison with the reference engine are those of a run
+of 2026-12-22, with Varpulis at `d30ce16` and this backend at 0.4.0. The time and the memory
+are those of a run of 2026-09-23, with Varpulis at `9e92c0b` and this backend at 0.2.0. Both
+runs convert SigmaHQ at `16eb587` (2026-09-22).
 
 | | |
 |---|---|
