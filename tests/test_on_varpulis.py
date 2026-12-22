@@ -237,7 +237,8 @@ def test_a_count_over_several_rules_counts_the_events_of_each_and_an_event_of_tw
             ssh,
             rdp,
             correlation(
-                "Failures", "event_count", ["SshFailure", "RdpFailure"], ["account"], condition={"gte": 1},
+                "Failures", "event_count", ["SshFailure", "RdpFailure"], ["account"],
+                condition={"gte": 1, "field": "account"},  # A `field` says nothing in a count of events.
                 aliases={"account": {"SshFailure": "user", "RdpFailure": "TargetUserName"}},
             ),
         ],

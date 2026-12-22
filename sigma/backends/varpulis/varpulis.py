@@ -436,7 +436,9 @@ class VplCorrelation:
 
     @property
     def measured(self) -> list[str]:
-        """The fields whose values it counts, sums..."""
+        """The fields whose values it counts, sums... Events and rules are counted whatever they hold."""
+        if self.rule.type in (SigmaCorrelationType.EVENT_COUNT, *TEMPORAL):
+            return []
         measured = getattr(self.rule.condition, "fieldref", None) or []
         return [measured] if isinstance(measured, str) else list(measured)
 
@@ -831,6 +833,8 @@ class VarpulisBackend(TextQueryBackend):
         if getattr(condition, "op", None) is None:
             raise refuse("a condition that combines rules (`a and not b`) is not supported, only one on their number")
         names = [reference.reference for reference in rule.rules]
+        if not names:
+            raise refuse("it refers to no rule")
         if rule.type != SigmaCorrelationType.TEMPORAL_ORDERED and len(set(names)) < len(names):
             raise refuse("it names the same rule twice")
         correlation = VplCorrelation(rule, [])
@@ -848,7 +852,10 @@ class VarpulisBackend(TextQueryBackend):
                 raise refuse("`temporal_ordered` asks for all its rules, in their order; for some of them, use `temporal`")
         elif rule.type != SigmaCorrelationType.EVENT_COUNT and not correlation.measured:
             raise refuse(f"a {rule.type.name.lower()} needs the `field` it is about in its condition")
-        if rule.type == SigmaCorrelationType.VALUE_PERCENTILE and condition.percentile is None:
+        elif rule.type != SigmaCorrelationType.VALUE_COUNT and len(correlation.measured) > 1:
+            raise refuse(f"a {rule.type.name.lower()} is about one `field`, not {len(correlation.measured)}")
+        percentile = condition.percentile if rule.type == SigmaCorrelationType.VALUE_PERCENTILE else 0
+        if percentile is None or not 0 <= percentile <= 100:
             raise refuse("a value_percentile needs the `percentile` (0 to 100) in its condition")
         if not correlation.possible:
             raise refuse(
