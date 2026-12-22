@@ -6,8 +6,10 @@ correlation rule becomes what VPL has natively instead of a search pipeline:
 
 * `temporal_ordered` is a sequence, `A as a -> B where host == a.host as b`,
   judged in the time the events carry (`.within()`);
-* `temporal` (any order) is the same sequence in every order of its rules;
-* `event_count` and `value_count` are a windowed aggregate per group.
+* `temporal` is the same in any order, `A as a and B as b`;
+* the counts (`event_count`, `value_count`, `value_sum`...) are an aggregate per
+  group in windows of the timespan; one of at least N that a temporal rule reads
+  is a sequence of N events, known as soon as the Nth is there.
 
 String matching is case-insensitive unless the rule says `|cased`, as Sigma
 specifies: the field is lowered and the value is lowered here. Values are
@@ -18,9 +20,11 @@ exactly as the rule wrote it.
 
 from __future__ import annotations
 
-import itertools
+import operator
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
+from itertools import combinations
 from typing import Any, ClassVar
 
 from sigma.conditions import (
@@ -29,6 +33,7 @@ from sigma.conditions import (
     ConditionItem,
     ConditionNOT,
     ConditionOR,
+    ConditionValueExpression,
 )
 from sigma.conversion.base import TextQueryBackend
 from sigma.conversion.state import ConversionState
@@ -37,14 +42,26 @@ from sigma.correlations import (
     SigmaCorrelationRule,
     SigmaCorrelationType,
 )
-from sigma.exceptions import SigmaConversionError, SigmaError, SigmaFeatureNotSupportedByBackendError
+from sigma.exceptions import (
+    SigmaConversionError,
+    SigmaError,
+    SigmaFeatureNotSupportedByBackendError,
+    SigmaPlaceholderError,
+)
 from sigma.rule import SigmaRule
 from sigma.types import (
     CompareOperators,
+    Placeholder,
+    SigmaBool,
+    SigmaCasedString,
+    SigmaCIDRExpression,
     SigmaCompareExpression,
+    SigmaExpansion,
+    SigmaNumber,
     SigmaRegularExpression,
     SigmaRegularExpressionFlag,
     SigmaString,
+    SigmaTimestampPart,
     SpecialChars,
 )
 
@@ -122,6 +139,12 @@ CONTEXT_FIELDS: dict[str, list[str]] = {
 
 VPL_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+#: Words VPL reads as its own where an expression reads a field.
+VPL_WORDS = {"if", "then", "else", "not", "null", "true", "false"}
+
+#: What an alert says besides the fields of its events.
+ALERT_NAMES = ("event_type", "timestamp", "rule", "sigma_id", "level", "mitre")
+
 
 def camel(*words: str | None) -> str:
     """`('windows', 'process_creation')` -> `WindowsProcessCreation`."""
@@ -187,11 +210,11 @@ def vpl_str(text: str) -> str:
 
 def vpl_field(name: str) -> str:
     """How an expression reads a field: dots read nested objects, and a part
-    that is not an identifier (`cs-uri-query`, W3C web and proxy logs) goes
-    between backticks."""
+    that is not an identifier (`cs-uri-query`, W3C web and proxy logs) or is a
+    word of VPL (`if`) goes between backticks."""
     parts = []
     for part in name.split("."):
-        if VPL_IDENTIFIER.match(part):
+        if VPL_IDENTIFIER.match(part) and part not in VPL_WORDS:
             parts.append(part)
         elif part and "`" not in part and "\n" not in part:
             parts.append(f"`{part}`")
@@ -203,10 +226,34 @@ def vpl_field(name: str) -> str:
 
 
 def vpl_key(name: str) -> str:
-    """A name the program gives (an emitted field, an aggregate): an
-    identifier, so `cs-uri-query` becomes `cs_uri_query`."""
+    """The name of a field in an alert: an identifier, so `cs-uri-query`
+    becomes `cs_uri_query`."""
     key = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if key in VPL_WORDS:
+        return f"`{key}`"
     return key if re.match(r"[A-Za-z_]", key) else "_" + key
+
+
+def unique(wanted: str, taken: set[str], separator: str = "") -> str:
+    """`wanted`, or numbered from 2 when something else has that name."""
+    name, n = wanted, 1
+    while name in taken:
+        n += 1
+        name = f"{wanted}{separator}{n}"
+    taken.add(name)
+    return name
+
+
+def vpl_number(number: int | float) -> str:
+    """A number as VPL writes it: an integer of 64 bits, or digits with a decimal point."""
+    if isinstance(number, int) and abs(number) < 2**63:
+        return str(number)
+    text = format(Decimal(str(number)), "f")
+    return text if "." in text else text + ".0"
+
+
+#: A text that is how a number is written, and so may have been logged as one.
+NUMBER_TEXT = re.compile(r"0|-?[1-9]\d*|-?(0|[1-9]\d{0,14})\.\d*[1-9]", re.ASCII)
 
 
 # Characters with a meaning in Rust regex syntax. Rust accepts a backslash
@@ -265,39 +312,133 @@ def referenced_first(rules: list[Any]) -> list[Any]:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(eq=False)
 class VplRule:
-    """A Sigma rule converted: one stream over one event type."""
+    """A Sigma rule converted: conditions over the events of its log source."""
 
-    name: str
-    title: str
-    rule_id: str | None
-    level: str | None
+    rule: SigmaRule
     event_types: list[str]
-    where: str
+    #: One per condition of the rule: it matches when any of them does.
+    conditions: list[str]
     fields: list[str]
-    mitre: list[str]
-    output: bool = True
-    #: The alerts of a correlation that another correlation refers to: its
-    #: stream is the correlation's own, already written.
-    correlation: bool = False
-
-
-@dataclass
-class VplCorrelation:
-    """A correlation rule converted: one or more streams over rule streams."""
-
-    title: str
-    rule_id: str | None
-    level: str | None
-    rules: list[VplRule]
-    streams: list[str] = field(default_factory=list)
-    output: bool = True
+    #: The test that picks the rule's events in their channel.
+    channel: str | None = None
     name: str = ""
-    #: The fields its alerts carry besides the rule's identity (group-by keys).
-    keys: list[str] = field(default_factory=list)
-    #: Streams it reads that are not alerts (a `temporal` marks each rule's events).
-    feeders: list[str] = field(default_factory=list)
+    late: ClassVar[bool] = False
+
+    @property
+    def where(self) -> str:
+        where = self.conditions[0]
+        if len(self.conditions) > 1:
+            where = " or ".join(f"({c})" for c in self.conditions)
+        return f"{self.channel} and ({where})" if self.channel else where
+
+
+#: The conditions of a correlation: how VPL writes them, and what they say.
+OPERATORS = {
+    SigmaCorrelationConditionOperator.LT: ("<", operator.lt),
+    SigmaCorrelationConditionOperator.LTE: ("<=", operator.le),
+    SigmaCorrelationConditionOperator.GT: (">", operator.gt),
+    SigmaCorrelationConditionOperator.GTE: (">=", operator.ge),
+    SigmaCorrelationConditionOperator.EQ: ("==", operator.eq),
+    SigmaCorrelationConditionOperator.NEQ: ("!=", operator.ne),
+}
+
+#: What each type measures in a window, over the `value` its events bring.
+AGGREGATES = {
+    SigmaCorrelationType.EVENT_COUNT: "count()",
+    SigmaCorrelationType.VALUE_COUNT: "count_distinct(value)",
+    SigmaCorrelationType.VALUE_SUM: "sum(value)",
+    SigmaCorrelationType.VALUE_AVG: "avg(value)",
+    SigmaCorrelationType.VALUE_PERCENTILE: "percentile(value, {percentile})",
+    SigmaCorrelationType.VALUE_MEDIAN: "median(value)",
+    SigmaCorrelationType.TEMPORAL: "count_distinct(value)",
+    SigmaCorrelationType.TEMPORAL_ORDERED: "count_distinct(value)",
+}
+TEMPORAL = (SigmaCorrelationType.TEMPORAL, SigmaCorrelationType.TEMPORAL_ORDERED)
+
+#: Up to how many events, or values, a count that a temporal correlation reads
+#: is matched one by one. At these numbers an event of a group that keeps
+#: reaching the count costs about a quarter of a millisecond: each one is
+#: compared with the counts under way, and each value with those before it.
+MOST_STEPS = {SigmaCorrelationType.EVENT_COUNT: 100, SigmaCorrelationType.VALUE_COUNT: 20}
+
+
+@dataclass(eq=False)
+class VplCorrelation:
+    """A correlation rule, checked. Its streams are written with the program."""
+
+    rule: SigmaCorrelationRule
+    #: What it refers to, in its order.
+    rules: list[VplRule | VplCorrelation]
+    name: str = ""
+    #: The name its alerts, and its streams, give to each group-by field.
+    keys: dict[str, str] = field(default_factory=dict)
+    event_types: ClassVar[list[str]] = []
+
+    @property
+    def group(self) -> list[str]:
+        return list(dict.fromkeys(self.rule.group_by or []))
+
+    @property
+    def seconds(self) -> int:
+        return self.rule.timespan.seconds
+
+    @property
+    def everything(self) -> bool:
+        """A temporal correlation that asks for all its rules."""
+        condition, n = self.rule.condition, len(self.rules)
+        most = [k for k in range(1, n + 1) if OPERATORS[condition.op][1](k, condition.count)]
+        return self.rule.type in TEMPORAL and most == [n]
+
+    @property
+    def possible(self) -> bool:
+        """Whether a group that has an event can meet the condition."""
+        condition, rules = self.rule.condition, len(self.rules)
+        if self.measured and self.rule.type != SigmaCorrelationType.VALUE_COUNT:
+            return True
+        near = {int(condition.count) + d for d in (-1, 0, 1)}
+        counts = {1, rules} | near if self.rule.type in TEMPORAL else {1} | near
+        most = rules if self.rule.type in TEMPORAL else max(counts)
+        return any(OPERATORS[condition.op][1](k, condition.count) for k in counts if 1 <= k <= most)
+
+    @property
+    def windowed(self) -> bool:
+        """What it says is known when a window of the timespan ends."""
+        return not self.everything or len(self.rules) == 1
+
+    @property
+    def steps(self) -> int | None:
+        """How many events reach a count of at least N, when a few do: it is then known at the last of them."""
+        condition = self.rule.condition
+        if not self.windowed or self.rule.type not in MOST_STEPS:
+            return None
+        if condition.op == SigmaCorrelationConditionOperator.GTE:
+            n = -int(-condition.count // 1)
+        elif condition.op == SigmaCorrelationConditionOperator.GT:
+            n = int(condition.count // 1) + 1
+        else:
+            return None
+        return n if 2 <= n <= MOST_STEPS[self.rule.type] else None
+
+    @property
+    def late(self) -> bool:
+        """A temporal correlation reads it at the end of its window, after the events it is about."""
+        return self.windowed and self.steps is None
+
+    def named_in(self, i: int, name: str) -> str:
+        """What the rule at place `i` calls a field: its alias there, if it has one."""
+        alias = (self.rule.aliases.aliases if self.rule.aliases else {}).get(name)
+        for reference, alias_name in alias.mapping.items() if alias else ():
+            if reference.reference == self.rule.rules[i].reference:
+                return alias_name
+        return name
+
+    @property
+    def measured(self) -> list[str]:
+        """The fields whose values it counts, sums..."""
+        measured = getattr(self.rule.condition, "fieldref", None) or []
+        return [measured] if isinstance(measured, str) else list(measured)
 
 
 # ---------------------------------------------------------------------------
@@ -316,7 +457,7 @@ class VarpulisBackend(TextQueryBackend):
     }
     requires_pipeline: ClassVar[bool] = False
     correlation_methods: ClassVar[dict[str, str]] = {
-        "default": "Native VPL: a sequence for temporal rules, a windowed aggregate for counts",
+        "default": "Native VPL: a pattern for temporal rules, a windowed aggregate for counts",
     }
     default_correlation_method: ClassVar[str] = "default"
     # The correlation needs each referenced rule converted whole (its event
@@ -338,12 +479,12 @@ class VarpulisBackend(TextQueryBackend):
     wildcard_multi: ClassVar[str] = "*"
     wildcard_single: ClassVar[str] = "?"
     str_quote: ClassVar[str] = "'"
-    bool_values: ClassVar[dict[bool, str | None]] = {True: "true", False: "false"}
 
     field_null_expression: ClassVar[str] = "is_null({field})"
     field_exists_expression: ClassVar[str] = "not is_null({field})"
     field_not_exists_expression: ClassVar[str] = "is_null({field})"
-    compare_op_expression: ClassVar[str] = "{field} {operator} {value}"
+    # A number logged as a text is compared as the number it writes.
+    compare_op_expression: ClassVar[str] = "to_float({field}) {operator} {value}"
     compare_operators: ClassVar[dict[CompareOperators, str]] = {
         CompareOperators.LT: "<",
         CompareOperators.LTE: "<=",
@@ -356,8 +497,10 @@ class VarpulisBackend(TextQueryBackend):
     field_equals_field_contains_expression: ClassVar[str] = "contains({field1}, {field2})"
     field_equals_field_escaping_quoting: tuple[bool, bool] = (True, True)
 
-    # No `in` operator: pySigma expands a list into `or`.
-    field_in_list_expression: ClassVar[str | None] = None
+    # A list of plain values is one `in`; with wildcards, an `or`.
+    convert_or_as_in: ClassVar[bool] = True
+    convert_and_as_in: ClassVar[bool] = False
+    in_expressions_allow_wildcards: ClassVar[bool] = False
     # Keyword searches (a value with no field) have no equivalent: an event
     # has no "all fields" string to search.
     unbound_value_str_expression: ClassVar[str | None] = None
@@ -366,7 +509,7 @@ class VarpulisBackend(TextQueryBackend):
 
     def __init__(self, processing_pipeline=None, collect_errors: bool = False, **backend_options: Any):
         super().__init__(processing_pipeline, collect_errors, **backend_options)
-        self._names: dict[str, int] = {}
+        self._current: VplRule | None = None
 
     def convert(self, rule_collection, output_format=None, correlation_method=None, callback=None):
         # pySigma resolves the references and sorts again; a list already in
@@ -374,6 +517,10 @@ class VarpulisBackend(TextQueryBackend):
         rule_collection.resolve_rule_references()
         rule_collection.rules = referenced_first(rule_collection.rules)
         return super().convert(rule_collection, output_format, correlation_method, callback)
+
+    def convert_rule(self, *args: Any, **options: Any) -> list[VplRule]:
+        # One stream per rule, whatever the number of its conditions.
+        return list(dict.fromkeys(super().convert_rule(*args, **options)))
 
     # --- fields ------------------------------------------------------------
 
@@ -392,10 +539,101 @@ class VarpulisBackend(TextQueryBackend):
             return f"`{name}`"
         return vpl_field(name)
 
+    # --- lists -------------------------------------------------------------
+
+    #: The engine nests 256 operators, and each `or` of a chain is one more: a
+    #: longer list is an `or` of groups between parentheses, and so is a list of
+    #: lists.
+    longest_chain: ClassVar[int] = 16
+
+    def compare_precedence(self, outer: Any, inner: Any) -> bool:
+        a_list_in_a_list = isinstance(outer, ConditionOR) and isinstance(inner, ConditionOR)
+        return not a_list_in_a_list and super().compare_precedence(outer, inner)
+
+    def convert_condition(self, cond: Any, state: ConversionState) -> Any:
+        if isinstance(cond, (ConditionAND, ConditionOR, ConditionNOT)):
+            cond = type(cond)([self._spelled_out(arg) for arg in cond.args], cond.source)
+        return super().convert_condition(self._spelled_out(cond), state)
+
+    @staticmethod
+    def _spelled_out(cond: Any) -> Any:
+        """A value that stands for several, the prefixes of a network or what
+        `|windash` gives, as the `or` of them: it gets the parentheses that an
+        `or` needs in an `and` or after a `not`."""
+        value = getattr(cond, "value", None)
+        if isinstance(value, SigmaCIDRExpression):
+            values = [SigmaString(prefix) for prefix in value.expand()]
+        elif isinstance(value, SigmaExpansion):
+            values = value.values
+        else:
+            return cond
+        if isinstance(cond, ConditionFieldEqualsValueExpression):
+            tests = [ConditionFieldEqualsValueExpression(cond.field, v) for v in values]
+        else:
+            tests = [ConditionValueExpression(v) for v in values]
+        return ConditionOR(tests, cond.source) if len(tests) > 1 else tests[0]
+
+    def convert_condition_or(self, cond: ConditionOR, state: ConversionState) -> Any:
+        return self._chain(super().convert_condition_or, cond, state)
+
+    def convert_condition_and(self, cond: ConditionAND, state: ConversionState) -> Any:
+        return self._chain(super().convert_condition_and, cond, state)
+
+    def _chain(self, convert: Any, cond: ConditionOR | ConditionAND, state: ConversionState) -> Any:
+        n = self.longest_chain
+        if len(cond.args) <= n:
+            return convert(cond, state)
+        word = self.or_token if isinstance(cond, ConditionOR) else self.and_token
+        groups = [convert(type(cond)(cond.args[i : i + n]), state) for i in range(0, len(cond.args), n)]
+        while len(groups) > 1:
+            groups = [f" {word} ".join(f"({g})" for g in groups[i : i + n]) for i in range(0, len(groups), n)]
+        return groups[0]
+
+    def decide_convert_condition_as_in_expression(self, cond: ConditionOR | ConditionAND, state: ConversionState) -> bool:
+        return super().decide_convert_condition_as_in_expression(cond, state) and not any(
+            isinstance(arg.value, SigmaTimestampPart)
+            or isinstance(arg.value, SigmaString)
+            and arg.value.contains_placeholder()
+            for arg in cond.args
+        )
+
+    def convert_condition_as_in_expression(self, cond: ConditionOR | ConditionAND, state: ConversionState) -> str:
+        return self._equals(self.escape_and_quote_field(cond.args[0].field), [arg.value for arg in cond.args])
+
+    @staticmethod
+    def _equals(field_name: str, values: list[SigmaString | SigmaNumber | SigmaBool]) -> str:
+        """The field is one of the values. A number or a boolean is found whether
+        the event carries it as such or as a text, however the rule wrote it:
+        one shipper writes `4624`, another `"4624"`."""
+        found: dict[str, dict[str, None]] = {}
+        for value in values:
+            cased = isinstance(value, SigmaCasedString)
+            if isinstance(value, SigmaString):
+                text = "".join(part for part in value.iter_parts() if isinstance(part, str))
+                text = text if cased else text.lower()
+                number = (float(text) if "." in text else int(text)) if NUMBER_TEXT.fullmatch(text) else None
+            else:
+                number = value.number if isinstance(value, SigmaNumber) else None
+                text = str(value).lower()
+            if number is None:
+                subject = field_name if cased else f"lower({field_name})"
+                if text in ("true", "false") and not cased:
+                    subject = f"lower(to_string({field_name}))"
+                written = [vpl_str(text)]
+            elif number % 1 or (isinstance(number, int) and abs(number) > 2**53):
+                # `to_float` does not tell 6.1 from 6.10, nor a long number from the next one.
+                subject, written = field_name, [vpl_number(number), vpl_str(text)]
+            else:
+                subject, written = f"to_float({field_name})", [vpl_number(number)]
+            found.setdefault(subject, {}).update(dict.fromkeys(written))
+        return " or ".join(
+            f"{subject} == {next(iter(among))}" if len(among) == 1 else f"{subject} in [{', '.join(among)}]"
+            for subject, among in found.items()
+        )
+
     # --- string values -----------------------------------------------------
 
     def _string_match(self, field_name: str, value: SigmaString, cased: bool) -> str:
-        subject = field_name if cased else f"lower({field_name})"
         if not cased:
             value = value.lower()
         parts = []
@@ -404,11 +642,18 @@ class VarpulisBackend(TextQueryBackend):
             if part == SpecialChars.WILDCARD_MULTI and parts and parts[-1] == SpecialChars.WILDCARD_MULTI:
                 continue
             parts.append(part)
-        texts = [p for p in parts if isinstance(p, str)]
+            if isinstance(part, Placeholder):
+                raise SigmaPlaceholderError(
+                    f"the placeholder %{part.name}% has no value: give it one with a processing pipeline"
+                )
         specials = [p for p in parts if not isinstance(p, str)]
 
         if not specials:
-            return f"{subject} == {vpl_str(''.join(texts))}"
+            return self._equals(field_name, [value])
+        if re.fullmatch("[0-9]+", "".join(p for p in parts if isinstance(p, str))):
+            # The event may carry them as a number.
+            field_name, cased = f"to_string({field_name})", True
+        subject = field_name if cased else f"lower({field_name})"
         if all(p == SpecialChars.WILDCARD_MULTI for p in specials):
             shape = tuple("*" if p == SpecialChars.WILDCARD_MULTI else "s" for p in parts)
             if shape == ("*",) or shape == ("*", "*"):
@@ -464,7 +709,9 @@ class VarpulisBackend(TextQueryBackend):
     def convert_condition_field_eq_val_num(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
     ) -> str:
-        return f"{self.escape_and_quote_field(cond.field)} == {cond.value}"
+        return self._equals(self.escape_and_quote_field(cond.field), [cond.value])
+
+    convert_condition_field_eq_val_bool = convert_condition_field_eq_val_num
 
     def convert_condition_field_compare_op_val(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
@@ -473,8 +720,11 @@ class VarpulisBackend(TextQueryBackend):
         return self.compare_op_expression.format(
             field=self.escape_and_quote_field(cond.field),
             operator=self.compare_operators[value.op],
-            value=value.number,
+            value=vpl_number(value.number.number),
         )
+
+    def convert_condition_field_eq_val_timestamp_part(self, cond: Any, state: ConversionState) -> str:
+        raise SigmaFeatureNotSupportedByBackendError("a part of a timestamp (`|hour`, `|day`...) cannot be read in VPL")
 
     def _keyword_field(self) -> str:
         name = self.backend_options.get("keyword_field")
@@ -484,31 +734,21 @@ class VarpulisBackend(TextQueryBackend):
                 "fields to search; name the field that holds the log line with "
                 "-O keyword_field=message"
             )
-        return self._field(str(name))
+        return str(name)
 
     def convert_condition_val_str(self, cond: Any, state: ConversionState) -> str:
         # A keyword matches anywhere in the line, as Sigma specifies.
         wildcard = SigmaString("*")
-        return self._string_match(self._keyword_field(), wildcard + cond.value + wildcard, cased=False)
+        return self._string_match(self._field(self._keyword_field()), wildcard + cond.value + wildcard, cased=False)
 
     def convert_condition_val_num(self, cond: Any, state: ConversionState) -> str:
-        return f"contains(to_string({self._keyword_field()}), {vpl_str(str(cond.value))})"
+        return f"contains(to_string({self._field(self._keyword_field())}), {vpl_str(str(cond.value))})"
 
     def convert_condition_val_re(self, cond: Any, state: ConversionState) -> str:
-        field_name = self._keyword_field()
-        return self.convert_condition_field_eq_val_re(
-            ConditionFieldEqualsValueExpression(field_name, cond.value), state
-        ).replace(f"regex_match({self._field(field_name)},", f"regex_match({field_name},", 1)
+        line = ConditionFieldEqualsValueExpression(self._keyword_field(), cond.value)
+        return self.convert_condition_field_eq_val_re(line, state)
 
     # --- one rule ----------------------------------------------------------
-
-    def _unique_name(self, wanted: str) -> str:
-        n = self._names.get(wanted, 0) + 1
-        self._names[wanted] = n
-        return wanted if n == 1 else f"{wanted}{n}"
-
-    def _stream_name(self, rule: SigmaRule | SigmaCorrelationRule) -> str:
-        return self._unique_name(camel(getattr(rule, "name", None) or rule.title or "SigmaRule"))
 
     def _event_types(self, rule: SigmaRule) -> list[str]:
         forced = self.backend_options.get("event_type")
@@ -541,205 +781,24 @@ class VarpulisBackend(TextQueryBackend):
     def finalize_query_default(
         self, rule: SigmaRule, query: str, index: int, state: ConversionState
     ) -> VplRule:
+        if index and self._current and self._current.rule is rule:
+            # The rule matches when any of its conditions does.
+            self._current.conditions.append(query)
+            return self._current
         event_types = self._event_types(rule)
         event_id = channel_event_id(rule)
-        return VplRule(
-            name=self._stream_name(rule),
-            title=rule.title,
-            rule_id=str(rule.id) if rule.id else None,
-            level=str(rule.level.name).lower() if rule.level else None,
+        self._current = VplRule(
+            rule=rule,
             event_types=event_types,
-            where=query if event_id is None else f"EventID == {event_id} and ({query})",
+            conditions=[query],
             fields=list(dict.fromkeys(self._detection_fields(rule) + context_fields(event_types))),
-            mitre=self._mitre(rule),
-            output=bool(getattr(rule, "_output", True)),
+            channel=None if event_id is None else self._equals("EventID", [SigmaNumber(event_id)]),
         )
+        return self._current
 
     finalize_query_vejas = finalize_query_default
 
     # --- correlations ------------------------------------------------------
-
-    def _referenced(self, rule: SigmaCorrelationRule) -> list[VplRule]:
-        out = []
-        for ref in rule.rules:
-            try:
-                converted = ref.rule.get_conversion_result()
-            except SigmaConversionError:
-                converted = None
-            if converted and isinstance(converted[0], VplCorrelation):
-                # A correlation over a correlation reads the stream of its alerts.
-                inner = converted[0]
-                if len(inner.streams) > 1:
-                    raise SigmaFeatureNotSupportedByBackendError(
-                        f"correlation '{rule.title}' refers to '{inner.title}', a temporal "
-                        "correlation of up to three rules, which is a sequence per order of its "
-                        "rules rather than one stream to read"
-                    )
-                converted = [
-                    VplRule(
-                        name=inner.name,
-                        title=inner.title,
-                        rule_id=inner.rule_id,
-                        level=inner.level,
-                        event_types=[],
-                        where="",
-                        fields=[],
-                        mitre=[],
-                        output=False,
-                        correlation=True,
-                    )
-                ]
-            if not converted or not isinstance(converted[0], VplRule):
-                raise SigmaFeatureNotSupportedByBackendError(
-                    f"correlation '{rule.title}' refers to a rule that did not convert"
-                )
-            out.append(converted[0])
-        return out
-
-    def _field_in(self, rule: SigmaCorrelationRule, group_field: str, referenced: VplRule, ref) -> str:
-        """The name a group-by field has in one referenced rule (aliases)."""
-        aliases = rule.aliases.aliases if rule.aliases else {}
-        alias = aliases.get(group_field)
-        if alias is not None:
-            for key, name in alias.mapping.items():
-                if key.reference == ref.reference:
-                    return self.escape_and_quote_field(name)
-        return self.escape_and_quote_field(group_field)
-
-    def _group_field(self, rule: SigmaCorrelationRule, group_field: str, referenced: VplRule, ref) -> str:
-        """A group-by field as a referenced rule's events carry it; the alerts
-        of a correlation carry it under its key."""
-        if referenced.correlation:
-            return vpl_key(group_field)
-        return self._field_in(rule, group_field, referenced, ref)
-
-    def _meta(self, rule: SigmaCorrelationRule | VplRule) -> list[str]:
-        if isinstance(rule, VplRule):
-            title, rid, level, mitre = rule.title, rule.rule_id, rule.level, rule.mitre
-        else:
-            title = rule.title
-            rid = str(rule.id) if rule.id else None
-            level = str(rule.level.name).lower() if rule.level else None
-            mitre = self._mitre(rule)
-        meta = [f"rule: {vpl_str(title)}"]
-        if rid:
-            meta.append(f"sigma_id: {vpl_str(rid)}")
-        if level:
-            meta.append(f"level: {vpl_str(level)}")
-        if mitre:
-            meta.append(f"mitre: {vpl_str(','.join(mitre))}")
-        return meta
-
-    @staticmethod
-    def _within(rule: SigmaCorrelationRule) -> str:
-        spec = rule.timespan.spec
-        if not re.fullmatch(r"\d+[smhd]", spec):
-            return f"{rule.timespan.seconds}s"
-        return spec
-
-    def _sequence(
-        self,
-        rule: SigmaCorrelationRule,
-        name: str,
-        order: list[tuple[Any, VplRule]],
-    ) -> str:
-        group = list(rule.group_by or [])
-        aliases = [chr(ord("a") + i) for i in range(len(order))]
-        first_ref, first = order[0]
-        lines = [f"stream {name} = {first.name} as {aliases[0]}"]
-        for (ref, step), alias in zip(order[1:], aliases[1:]):
-            conds = [
-                f"{self._group_field(rule, g, step, ref)} == {aliases[0]}.{self._group_field(rule, g, first, first_ref)}"
-                for g in group
-            ]
-            where = f" where {' and '.join(conds)}" if conds else ""
-            lines.append(f"    -> {step.name}{where} as {alias}")
-        lines.append(f"    .within({self._within(rule)})")
-        # partition_by is a speed-up when the group key has the same name in
-        # every rule; the equality in each step is what makes it correct.
-        if group:
-            names = {self._group_field(rule, group[0], r, ref) for ref, r in order}
-            if len(names) == 1:
-                lines.append(f"    .partition_by({names.pop()})")
-        emit = self._meta(rule)
-        for g in group:
-            emit.append(f"{vpl_key(g)}: {aliases[0]}.{self._group_field(rule, g, first, first_ref)}")
-        for (ref, step), alias in zip(order, aliases):
-            wanted = context_fields(step.event_types) + step.fields
-            for f in list(dict.fromkeys(wanted))[:8]:
-                emit.append(f"{step.name}_{vpl_key(f)}: {alias}.{self._field(f)}")
-        lines.append("    .emit(\n        " + ",\n        ".join(emit) + "\n    )")
-        return "\n".join(lines)
-
-    def _aggregate(self, rule: SigmaCorrelationRule, name: str, source: VplRule, measure: str) -> str:
-        group = [self._group_field(rule, g, source, rule.rules[0]) for g in (rule.group_by or [])]
-        keys = [vpl_key(g) for g in (rule.group_by or [])]
-        cond = rule.condition
-        if cond is None or getattr(cond, "op", None) is None:
-            raise SigmaFeatureNotSupportedByBackendError(
-                f"correlation '{rule.title}': only a single-comparison condition is supported"
-            )
-        op = {
-            SigmaCorrelationConditionOperator.LT: "<",
-            SigmaCorrelationConditionOperator.LTE: "<=",
-            SigmaCorrelationConditionOperator.GT: ">",
-            SigmaCorrelationConditionOperator.GTE: ">=",
-            SigmaCorrelationConditionOperator.EQ: "==",
-            SigmaCorrelationConditionOperator.NEQ: "!=",
-        }[cond.op]
-        lines = [f"stream {name} = {source.name}"]
-        if len(group) == 1:
-            lines.append(f"    .partition_by({group[0]})")
-        elif len(group) > 1:
-            lines.append("    .partition_by(" + " + '|' + ".join(f"to_string({g})" for g in group) + ")")
-        lines.append(f"    .window({self._within(rule)})")
-        aggs = [f"{k}: last({g})" for k, g in zip(keys, group)] + [f"n: {measure}"]
-        lines.append("    .aggregate(" + ", ".join(aggs) + ")")
-        lines.append(f"    .where(n {op} {cond.count})")
-        emit = self._meta(rule) + [f"{k}: {k}" for k in keys] + ["count: n"]
-        lines.append("    .emit(\n        " + ",\n        ".join(emit) + "\n    )")
-        return "\n".join(lines)
-
-    def _temporal(self, rule: SigmaCorrelationRule, name: str, pairs: list[tuple[Any, VplRule]]) -> tuple[list[str], str]:
-        """Every rule seen, in any order, within the timespan, over more than
-        three rules: each rule's events marked with the rule, merged, and the
-        distinct rules counted per group in windows of the timespan (as the
-        Splunk and Elasticsearch backends bucket time). Returns the marking
-        streams and the correlation."""
-        cond = rule.condition
-        if getattr(cond, "op", None) is None or getattr(cond, "count", None) is None:
-            raise SigmaFeatureNotSupportedByBackendError(
-                f"correlation '{rule.title}': a temporal condition other than a count of rules is not supported"
-            )
-        op = {
-            SigmaCorrelationConditionOperator.LT: "<",
-            SigmaCorrelationConditionOperator.LTE: "<=",
-            SigmaCorrelationConditionOperator.GT: ">",
-            SigmaCorrelationConditionOperator.GTE: ">=",
-            SigmaCorrelationConditionOperator.EQ: "==",
-            SigmaCorrelationConditionOperator.NEQ: "!=",
-        }[cond.op]
-        group = list(rule.group_by or [])
-        keys = [vpl_key(g) for g in group]
-        feeders, members = [], []
-        for ref, step in pairs:
-            member = self._unique_name(f"{name}_{step.name}")
-            marks = [f"sigma_rule: {vpl_str(step.name)}"] + [
-                f"{k}: {self._group_field(rule, g, step, ref)}" for g, k in zip(group, keys)
-            ]
-            feeders.append(f"stream {member} = {step.name}\n    .select({', '.join(marks)})")
-            members.append(member)
-        lines = [f"stream {name} = merge({', '.join(members)})"]
-        if len(keys) == 1:
-            lines.append(f"    .partition_by({keys[0]})")
-        elif len(keys) > 1:
-            lines.append("    .partition_by(" + " + '|' + ".join(f"to_string({k})" for k in keys) + ")")
-        lines.append(f"    .window({self._within(rule)})")
-        lines.append("    .aggregate(" + ", ".join([f"{k}: last({k})" for k in keys] + ["rules: count_distinct(sigma_rule)"]) + ")")
-        lines.append(f"    .where(rules {op} {cond.count})")
-        emit = self._meta(rule) + [f"{k}: {k}" for k in keys] + ["rules: rules"]
-        lines.append("    .emit(\n        " + ",\n        ".join(emit) + "\n    )")
-        return feeders, "\n".join(lines)
 
     def convert_correlation_rule(
         self,
@@ -749,7 +808,7 @@ class VarpulisBackend(TextQueryBackend):
         callback: Any = None,
     ) -> list[VplCorrelation]:
         try:
-            result = self._convert_correlation(rule, method)
+            result = [self._correlation(rule, method or self.default_correlation_method)]
         except SigmaError as e:
             if self.collect_errors:
                 self.errors.append((rule, e))
@@ -757,122 +816,444 @@ class VarpulisBackend(TextQueryBackend):
             raise
         # A correlation over this one reads its conversion, as over a rule.
         rule.set_conversion_result(result)
-        return result
+        return result if rule._output else []
 
-    def _convert_correlation(self, rule: SigmaCorrelationRule, method: str | None) -> list[VplCorrelation]:
-        method = method or self.default_correlation_method
+    def _correlation(self, rule: SigmaCorrelationRule, method: str) -> VplCorrelation:
+        """The rule and what it refers to, or why it does not convert."""
+
+        def refuse(why: str) -> SigmaFeatureNotSupportedByBackendError:
+            return SigmaFeatureNotSupportedByBackendError(f"correlation '{rule.title}': {why}")
+
         if method not in self.correlation_methods:
-            raise SigmaFeatureNotSupportedByBackendError(
-                f"correlation method '{method}' is not supported by the Varpulis backend"
-            )
+            raise refuse(f"the correlation method '{method}' is not supported by the Varpulis backend")
         self.last_processing_pipeline.apply(rule)
-        referenced = self._referenced(rule)
-        pairs = list(zip(rule.rules, referenced))
-        name = self._stream_name(rule)
-        kind = rule.type
-        streams: list[str] = []
-        feeders: list[str] = []
-        if kind == SigmaCorrelationType.TEMPORAL_ORDERED:
-            streams.append(self._sequence(rule, name, pairs))
-        elif kind == SigmaCorrelationType.TEMPORAL and len(pairs) <= 3:
-            for i, order in enumerate(itertools.permutations(pairs)):
-                streams.append(self._sequence(rule, name if i == 0 else f"{name}{i + 1}", list(order)))
-        elif kind == SigmaCorrelationType.TEMPORAL:
-            # Every order of four rules is 24 sequences, of six 720: count
-            # the distinct rules seen in a window instead.
-            feeders, stream = self._temporal(rule, name, pairs)
-            streams.append(stream)
-        elif kind == SigmaCorrelationType.EVENT_COUNT:
-            streams.append(self._aggregate(rule, name, referenced[0], "count()"))
-        elif kind == SigmaCorrelationType.VALUE_COUNT:
-            if not rule.condition or not rule.condition.fieldref:
-                raise SigmaFeatureNotSupportedByBackendError("value_count needs condition.field")
-            f = self._field_in(rule, rule.condition.fieldref, referenced[0], rule.rules[0])
-            streams.append(self._aggregate(rule, name, referenced[0], f"count_distinct({f})"))
-        elif kind == SigmaCorrelationType.VALUE_SUM:
-            f = self._field_in(rule, rule.condition.fieldref, referenced[0], rule.rules[0])
-            streams.append(self._aggregate(rule, name, referenced[0], f"sum({f})"))
-        elif kind == SigmaCorrelationType.VALUE_AVG:
-            f = self._field_in(rule, rule.condition.fieldref, referenced[0], rule.rules[0])
-            streams.append(self._aggregate(rule, name, referenced[0], f"avg({f})"))
-        else:
-            raise SigmaFeatureNotSupportedByBackendError(
-                f"correlation type '{kind.name.lower()}' is not supported by the Varpulis backend"
+        condition = rule.condition
+        if getattr(condition, "op", None) is None:
+            raise refuse("a condition that combines rules (`a and not b`) is not supported, only one on their number")
+        names = [reference.reference for reference in rule.rules]
+        if rule.type != SigmaCorrelationType.TEMPORAL_ORDERED and len(set(names)) < len(names):
+            raise refuse("it names the same rule twice")
+        correlation = VplCorrelation(rule, [])
+        for reference in rule.rules:
+            try:
+                converted = reference.rule.get_conversion_result()
+            except SigmaConversionError:
+                converted = None
+            if not converted:
+                raise refuse(f"the rule '{reference.reference}' did not convert")
+            correlation.rules.append(converted[0])
+
+        if rule.type in TEMPORAL:
+            if rule.type == SigmaCorrelationType.TEMPORAL_ORDERED and not correlation.everything:
+                raise refuse("`temporal_ordered` asks for all its rules, in their order; for some of them, use `temporal`")
+        elif rule.type != SigmaCorrelationType.EVENT_COUNT and not correlation.measured:
+            raise refuse(f"a {rule.type.name.lower()} needs the `field` it is about in its condition")
+        if rule.type == SigmaCorrelationType.VALUE_PERCENTILE and condition.percentile is None:
+            raise refuse("a value_percentile needs the `percentile` (0 to 100) in its condition")
+        if not correlation.possible:
+            raise refuse(
+                f"its condition, {condition.op.name.lower()} {condition.count}, never holds: a group is looked at "
+                "from its first event on, so a count is at least 1"
+                + (f" and at most {len(names)}, the number of rules" if rule.type in TEMPORAL else "")
             )
-        return [
-            VplCorrelation(
-                title=rule.title,
-                rule_id=str(rule.id) if rule.id else None,
-                level=str(rule.level.name).lower() if rule.level else None,
-                rules=referenced,
-                streams=streams,
-                output=bool(getattr(rule, "_output", True)),
-                name=name,
-                keys=[vpl_key(g) for g in (rule.group_by or [])],
-                feeders=feeders,
-            )
-        ]
+        for i, referenced in enumerate(correlation.rules):
+            if isinstance(referenced, VplCorrelation):
+                for name in correlation.group + correlation.measured:
+                    if correlation.named_in(i, name) not in referenced.group:
+                        raise refuse(
+                            f"it reads the field '{correlation.named_in(i, name)}' of '{names[i]}', a correlation, "
+                            f"which has no other fields than its group-by ({', '.join(referenced.group) or 'none'})"
+                        )
+        return correlation
 
     # --- the program -------------------------------------------------------
 
-    def _rule_stream(self, rule: VplRule, sources: dict[str, str], alert_to: str | None) -> str:
-        head = [f"# {rule.title}"]
-        if rule.rule_id or rule.level:
-            head.append(
-                "# sigma " + " ".join(x for x in [rule.rule_id, f"level {rule.level}" if rule.level else None] if x)
-            )
-        if len(rule.event_types) == 1:
-            source = sources[rule.event_types[0]]
-        else:
-            source = "merge(" + ", ".join(sources[t] for t in rule.event_types) + ")"
-        body = [f"stream {rule.name} = {source}", f"    .where({rule.where})"]
-        if rule.output:
-            emit = self._meta(rule) + list(
-                dict.fromkeys(f"{vpl_key(f)}: {self._field(f)}" for f in rule.fields)
-            )
-            body.append("    .emit(\n        " + ",\n        ".join(emit) + "\n    )")
-            if alert_to:
-                body.append(f"    .to(Bus, topic: {alert_to})")
-        return "\n".join(head + body)
-
-    def _program(self, queries: list[Any], vejas: bool) -> str:
-        rules: dict[str, VplRule] = {}
-        correlations: list[VplCorrelation] = []
-        for q in queries:
-            if isinstance(q, VplRule):
-                rules[q.name] = q
-            elif isinstance(q, VplCorrelation):
-                correlations.append(q)
-                for r in q.rules:
-                    if not r.correlation:
-                        rules.setdefault(r.name, r)
-        event_types = sorted({t for r in rules.values() for t in r.event_types})
-
-        out = ["# Converted from Sigma by pySigma-backend-varpulis."]
-        sources: dict[str, str] = {t: t for t in event_types}
-        alert_to = None
-        if vejas:
-            prefix = str(self.backend_options.get("subject_prefix", "logs"))
-            alert_to = vpl_str(str(self.backend_options.get("alert_subject", "alerts.sigma")))
-            out.append('\nconnector Bus = nats (\n    url: "ignored-by-vejas: the bus is NATS_URL"\n)')
-            for t in event_types:
-                sources[t] = f"{t}Source"
-                out.append(f"\nstream {t}Source = {t}\n    .from(Bus, topic: {vpl_str(prefix + '.' + t)})")
-        for rule in rules.values():
-            out.append("\n" + self._rule_stream(rule, sources, alert_to))
-        for corr in correlations:
-            head = f"# {corr.title}"
-            if corr.rule_id:
-                head += f"\n# sigma {corr.rule_id}" + (f" level {corr.level}" if corr.level else "")
-            if corr.feeders:
-                out.append("\n" + head + "\n" + "\n\n".join(corr.feeders))
-            for i, stream in enumerate(corr.streams):
-                text = stream + (f"\n    .to(Bus, topic: {alert_to})" if alert_to and corr.output else "")
-                out.append("\n" + (head + "\n" if i == 0 and not corr.feeders else "") + text)
-        return "\n".join(out) + "\n"
-
     def finalize_output_default(self, queries: list[Any]) -> str:
-        return self._program(queries, vejas=False)
+        return Program(self, queries).text()
 
     def finalize_output_vejas(self, queries: list[Any]) -> str:
-        return self._program(queries, vejas=True)
+        return Program(self, queries, vejas=True).text()
+
+
+# ---------------------------------------------------------------------------
+# The program
+# ---------------------------------------------------------------------------
+
+
+def operation(name: str, fields: dict[str, str], lines: bool = False) -> str:
+    """`.select(a: x, b: y)`, one field per line when there are many."""
+    named = [f"{name}: {value}" for name, value in fields.items()]
+    text = f".{name}({', '.join(named)})"
+    return text if len(text) <= 100 and not lines else f".{name}(\n        " + ",\n        ".join(named) + "\n    )"
+
+
+def where_all(tests: list[str]) -> str:
+    """The condition of a step, when it has one."""
+    return f" where {' and '.join(tests)}" if tests else ""
+
+
+class Program:
+    """A whole collection written as VPL.
+
+    The names are given here, where it is known which event types are read,
+    which rules correlations refer to, and which of those raise alerts of
+    their own. What a correlation reads and what raises an alert is one stream,
+    or two for a rule that does both: `NameEvents`, and `Name` that reads it.
+
+    A correlation compares the events of its rules by their `key`: the fields
+    of the group-by, as each rule calls them. An event that has no value for one
+    of them belongs to no group.
+    """
+
+    def __init__(self, backend: VarpulisBackend, queries: list[Any], vejas: bool = False):
+        self.backend = backend
+        items: dict[VplRule | VplCorrelation, None] = {}
+
+        def add(item: VplRule | VplCorrelation) -> None:
+            for referenced in getattr(item, "rules", []):
+                add(referenced)
+            items.setdefault(item)
+
+        for query in queries:
+            add(query)
+        self.rules = [i for i in items if isinstance(i, VplRule)]
+        self.correlations = [i for i in items if isinstance(i, VplCorrelation)]
+        self.readers = {i: [c for c in self.correlations if i in c.rules] for i in items}
+
+        event_types = sorted({t for r in self.rules for t in r.event_types})
+        self.sources = {t: f"{t}Source" if vejas else t for t in event_types}
+        self.names = {*event_types, *self.sources.values()}
+        for item in (*self.rules, *self.correlations):
+            item.name = self.named(camel(item.rule.name or item.rule.title or "SigmaRule"))
+        #: The stream where a correlation reads each rule: every one of its events,
+        #: or each event that reaches a count.
+        self.events: dict[VplRule | VplCorrelation, str] = {}
+        self.reached: dict[VplRule | VplCorrelation, str] = {}
+
+        self.out = ["# Converted from Sigma by pySigma-backend-varpulis."]
+        self.alert_to: list[str] = []
+        self.heading = ""
+        if vejas:
+            options = backend.backend_options
+            self.alert_to = [f".to(Bus, topic: {vpl_str(str(options.get('alert_subject', 'alerts.sigma')))})"]
+            self.out.append('\nconnector Bus = nats (\n    url: "ignored-by-vejas: the bus is NATS_URL"\n)')
+            for t in event_types:
+                topic = vpl_str(f"{options.get('subject_prefix', 'logs')}.{t}")
+                self.write(f"stream {self.sources[t]} = {t}", f".from(Bus, topic: {topic})")
+        # Rules over the same event types read one `merge()`, so that an event is the same one for all of them.
+        self.merged: dict[tuple[str, ...], str] = {}
+        for rule in self.rules:
+            types = tuple(rule.event_types)
+            if len(types) > 1 and types not in self.merged:
+                lines = [f"merge({', '.join(self.sources[t] for t in types)})"]
+                shared = sum(r.event_types == rule.event_types for r in self.rules) > 1
+                logs = rule.rule.logsource
+                self.merged[types] = self.stream(camel(logs.product, logs.category), lines) if shared else lines[0]
+
+    def text(self) -> str:
+        for item in (*self.rules, *self.correlations):
+            level = f"level {item.rule.level.name.lower()}" if item.rule.level else None
+            about = " ".join(str(x) for x in (item.rule.id, level) if x)
+            self.heading = f"# {self.title(item)}\n" + (f"# sigma {about}\n" if about else "")
+            self.rule(item) if isinstance(item, VplRule) else self.correlation(item)
+        return "\n".join(self.out) + "\n"
+
+    # --- writing -----------------------------------------------------------
+
+    def named(self, wanted: str) -> str:
+        return unique(wanted, self.names)
+
+    def write(self, *lines: str) -> None:
+        self.out.append("\n" + self.heading + "\n    ".join(lines))
+        self.heading = ""
+
+    def stream(self, wanted: str, lines: list[str]) -> str:
+        """The name of a stream made of these lines: a new one, unless they only name one."""
+        if len(lines) == 1 and VPL_IDENTIFIER.match(lines[0]):
+            return lines[0]
+        name = self.named(wanted)
+        self.write(f"stream {name} = {lines[0]}", *lines[1:])
+        return name
+
+    @staticmethod
+    def title(item: VplRule | VplCorrelation) -> str:
+        return " ".join((item.rule.title or "").split())
+
+    def alerts(self, item: VplRule | VplCorrelation) -> bool:
+        """A rule that correlations refer to raises alerts when one of them says `generate: true`."""
+        readers = self.readers[item]
+        return not readers or any(c.rule.generate for c in readers)
+
+    def finish(
+        self,
+        item: VplRule | VplCorrelation,
+        lines: list[str],
+        shown: dict[str, str],
+        read: bool,
+        kept: dict[str, str] | None = None,
+    ) -> None:
+        """The stream that correlations read, which holds what is `kept` (the events as they are, for a rule),
+        and the one that raises the alerts, which says what is `shown`."""
+        alerts = self.alerts(item)
+        if read:
+            if kept is not None:
+                lines = [*lines, operation("select", kept)]
+            name = self.events[item] = self.named(f"{item.name}Events") if alerts else item.name
+            self.write(f"stream {name} = {lines[0]}", *lines[1:])
+            lines = [name]
+            shown = shown if kept is None else {field: field for field in shown}
+        if alerts:
+            rule, mitre = item.rule, self.backend._mitre(item.rule)
+            alert = {"rule": vpl_str(self.title(item))}
+            if rule.id:
+                alert["sigma_id"] = vpl_str(str(rule.id))
+            if rule.level:
+                alert["level"] = vpl_str(rule.level.name.lower())
+            if mitre:
+                alert["mitre"] = vpl_str(",".join(mitre))
+            emit = operation("emit", {**alert, **shown}, lines=True)
+            self.write(f"stream {item.name} = {lines[0]}", *lines[1:], emit, *self.alert_to)
+
+    # --- one rule ----------------------------------------------------------
+
+    def rule(self, rule: VplRule) -> None:
+        source = self.merged.get(tuple(rule.event_types)) or self.sources[rule.event_types[0]]
+        taken = set(ALERT_NAMES)
+        shown = {unique(vpl_key(f), taken, "_"): self.backend._field(f) for f in rule.fields}
+        self.finish(rule, [source, f".where({rule.where})"], shown, read=bool(self.readers[rule]))
+        if rule in self.events:
+            self.reached[rule] = self.events[rule]
+
+    # --- what correlations read --------------------------------------------
+
+    def field(self, c: VplCorrelation, i: int, name: str) -> str:
+        """A field of the correlation as the events of its rule at place `i` hold it."""
+        item, name = c.rules[i], c.named_in(i, name)
+        return item.keys[name] if isinstance(item, VplCorrelation) else self.backend._field(name)
+
+    def key(self, c: VplCorrelation, i: int) -> list[str]:
+        return [self.field(c, i, name) for name in c.group]
+
+    def events_of(self, c: VplCorrelation, i: int, more: dict[str, str], tests: list[str]) -> list[str]:
+        """The events of the rule at place `i`, reduced to their `key` and what else the correlation takes from them."""
+        item, key = c.rules[i], self.key(c, i)
+        if isinstance(item, VplRule):
+            tests = [f"{k} is not null" for k in key] + tests
+        select = {"key": key[0] if len(key) == 1 else f"[{', '.join(key)}]"} if key else {}
+        select |= more
+        return [
+            (self.events if c.windowed else self.reached)[item],
+            *([f".where({' and '.join(tests)})"] if tests else []),
+            *([operation("select", select)] if select else []),
+        ]
+
+    @staticmethod
+    def keys_of(c: VplCorrelation, event: str = "") -> dict[str, str]:
+        """The group-by fields, under their names in the alert, read from the `key` of an event."""
+        parts = [f"{event}key"] if len(c.keys) == 1 else [f"{event}key[{i}]" for i in range(len(c.keys))]
+        return dict(zip(c.keys.values(), parts))
+
+    # --- correlations ------------------------------------------------------
+
+    def correlation(self, c: VplCorrelation) -> None:
+        what = "rules" if c.rule.type in TEMPORAL else "count"
+        taken = {*ALERT_NAMES, *([what, "first_seen", "last_seen"] if c.windowed else [])}
+        c.keys = {name: unique(vpl_key(name), taken, "_") for name in c.group}
+        readers = self.readers[c]
+        if not c.windowed:
+            in_order = c.rule.type == SigmaCorrelationType.TEMPORAL_ORDERED and not any(r.late for r in c.rules)
+            lines, shown = (self.sequence if in_order else self.together)(c, taken)
+            self.finish(c, lines, shown, bool(readers), shown)
+            self.reached[c] = self.events.get(c, "")
+            return
+
+        counted = self.counted(c)
+        # A temporal correlation reads a count at the event that reaches it when that can be told, and the others
+        # at the end of their window.
+        by_steps = [r for r in readers if c.steps and not r.windowed]
+        by_window = [r for r in readers if r not in by_steps]
+        if by_steps:
+            counted = [self.stream(f"{c.name}Counted", counted)]
+            lines = self.steps(c, counted[0])
+            name = f"{c.name}Reached" if by_window or self.alerts(c) else None
+            self.reached[c] = self.named(name) if name else c.name
+            self.write(f"stream {self.reached[c]} = {lines[0]}", *lines[1:])
+        if by_window or self.alerts(c):
+            shown = {**self.keys_of(c), what: what}
+            times = {}
+            if any(not r.windowed for r in by_window):
+                times = {"first_seen": "first(timestamp)", "last_seen": "last(timestamp)"}
+            lines = self.window(c, counted, what, times)
+            self.finish(c, lines, shown, bool(by_window), {**shown, **{t: t for t in times}})
+            self.reached.setdefault(c, self.events.get(c, ""))
+
+    def window(self, c: VplCorrelation, counted: list[str], what: str, times: dict[str, str]) -> list[str]:
+        """The value of an aggregate per group, in windows of the timespan."""
+        condition = c.rule.condition
+        percentile = (condition.percentile or 0) / 100
+        aggregate = AGGREGATES[c.rule.type].format(percentile=percentile)
+        by_key = {"key": "last(key)"} if c.keys else {}
+        return [
+            *counted,
+            *([".partition_by(key)"] if c.keys else []),
+            f".window({self.timespan(c)})",
+            operation("aggregate", {**by_key, what: aggregate, **times}),
+            f".where({what} {OPERATORS[condition.op][0]} {vpl_number(condition.count)})",
+        ]
+
+    def counted(self, c: VplCorrelation) -> list[str]:
+        """The events a count reads, those of all its rules, with the `value` each brings."""
+        kind, measured = c.rule.type, c.measured
+        parts = []
+        # An event of several rules counts once: the rules that read more event types go first, so that the others
+        # leave out what those have taken.
+        order = sorted(range(len(c.rules)), key=lambda i: -len(c.rules[i].event_types))
+        for place, i in enumerate(order):
+            fields = [self.field(c, i, name) for name in measured]
+            more, tests = {}, []
+            if kind in TEMPORAL:
+                more = {"value": vpl_str(c.rules[i].name)}
+            elif kind == SigmaCorrelationType.VALUE_COUNT:
+                more = {"value": fields[0] if len(fields) == 1 else f"[{', '.join(fields)}]"}
+                tests = [f"{f} is not null" for f in fields] if isinstance(c.rules[i], VplRule) else []
+            elif fields:
+                more = {"value": f"to_float({fields[0]})"}
+                tests = [f"to_float({fields[0]}) is not null"]
+            if kind not in (*TEMPORAL, SigmaCorrelationType.VALUE_COUNT):
+                tests += [f"not ({w})" for j in order[:place] if (w := self.taken_by(c, j, i))]
+            parts.append((c.rules[i].name, self.events_of(c, i, more, tests)))
+        if len(parts) == 1:
+            return parts[0][1]
+        return [f"merge({', '.join(self.stream(f'{c.name}_{name}', lines) for name, lines in parts)})"]
+
+    def taken_by(self, c: VplCorrelation, j: int, i: int) -> str | None:
+        """The test that the rule at place `j` counts an event, in the same group, that the rule at place `i` matches too."""
+        first, second = c.rules[j], c.rules[i]
+        if not second.event_types or not set(second.event_types) <= set(first.event_types):
+            return None
+        tests = [f"{a} == {b}" for a, b in zip(self.key(c, j), self.key(c, i)) if a != b]
+        for name in c.measured:
+            if self.field(c, j, name) != self.field(c, i, name):
+                tests.append(f"to_float({self.field(c, j, name)}) is not null")
+        return " and ".join([f"({first.where})", *tests]) if tests else first.where
+
+    def steps(self, c: VplCorrelation, counted: str) -> list[str]:
+        """A count of at least N as a sequence of N events, or of N events with values that differ."""
+        distinct = c.rule.type == SigmaCorrelationType.VALUE_COUNT
+        steps = [f"{counted} as e1"]
+        for n in range(2, c.steps + 1):
+            other = " and ".join(f"value != e{k}.value" for k in range(1, n))
+            steps.append(f"{counted} where {other} as e{n}" if distinct else counted)
+        pattern = self.pattern(c, "->", steps, self.timespan(c))
+        # From the last event that has the first value on: an earlier one makes no closer group of values.
+        again = [f".not({counted} where value == e1.value)"] if distinct else []
+        return [pattern, *again, operation("select", self.keys_of(c, "e1.") or {"count": str(c.steps)})]
+
+    def sequence(self, c: VplCorrelation, taken: set[str]) -> tuple[list[str], dict[str, str]]:
+        """The rules in their order, on their events as they are: one event takes one step."""
+        letters = self.letters(c)
+        keys = [self.key(c, i) for i in range(len(c.rules))]
+        steps, shown = [], {name: f"a.{k}" for name, k in zip(c.keys.values(), keys[0])}
+        for i, (item, letter) in enumerate(zip(c.rules, letters)):
+            if i == 0:
+                tests = [f"{k} is not null" for k in keys[0]] if isinstance(item, VplRule) else []
+            else:
+                tests = [f"{k} == a.{first}" for k, first in zip(keys[i], keys[0])]
+                before = c.rules[i - 1]
+                if self.overlap(before, item) and before.event_types != item.event_types:
+                    # `merge()` makes a copy of the event, which is then not the same one for both rules. (The
+                    # `where` of a step takes no list, unless it is in the arguments of a function.)
+                    tests.append(f"not (timestamp == {letters[i - 1]}.timestamp and coalesce({before.where}, false))")
+            steps.append(f"{self.reached[item]}{where_all(tests)} as {letter}")
+            shown |= {name: f"{letter}.{f}" for name, f in self.shown(item, taken).items()}
+        # The equalities make the group; the partition keeps the groups apart, which is faster.
+        shared = [k for k, *others in zip(*keys) if set(others) <= {k} and ("." not in k or k[0] == "`")]
+        lines = [steps[0], *(f"-> {step}" for step in steps[1:]), f".within({self.timespan(c)})"]
+        lines += [f".partition_by({shared[0]})"] if shared else []
+        # From the last event of the first rule on: an earlier one makes no closer sequence.
+        first, second = c.rules[:2]
+        if first is not second:
+            tests = ["b.timestamp is null"] if len(c.rules) > 2 else []
+            if self.overlap(first, second):
+                # Unless it is the second step, in the group that second step has.
+                own = [f"{k} == a.{first_key}" for k, first_key in zip(keys[1], keys[0]) if k != first_key]
+                tests.append(f"not ({' and '.join([f'({second.where})', *own] if own else [second.where])})")
+            tests += [f"{k} == a.{k}" for k in keys[0]]
+            lines.append(f".not({self.reached[first]}{where_all(tests)})")
+        return lines, shown
+
+    def together(self, c: VplCorrelation, taken: set[str]) -> tuple[list[str], dict[str, str]]:
+        """The rules in any order. One event may stand for several of them."""
+        letters, names = self.letters(c), []
+        late = [r.late for r in c.rules]
+        shown = self.keys_of(c, "a.")
+        for i, item in enumerate(c.rules):
+            fields = self.shown(item, taken)
+            shown |= {name: f"{letters[i]}.{name}" for name in fields}
+            times = {"first_seen": "first_seen", "last_seen": "last_seen"} if late[i] else {}
+            names.append(self.stream(f"{c.name}_{item.name}", self.events_of(c, i, {**fields, **times}, [])))
+        if any(late):
+            return [self.near(c, names, letters, late)], shown
+        # From the last event of the rule that came first on: an earlier one makes no closer group.
+        again = []
+        for name, letter in zip(names, letters):
+            others = [o for o in letters if o != letter]
+            opened = [f"({o}.timestamp is null or {letter}.timestamp < {o}.timestamp)" for o in others]
+            test = " and ".join(opened) if len(others) > 1 else f"{others[0]}.timestamp is null"
+            again.append(f".not({name} where {test})")
+        operands = [f"{name} as {letter}" for name, letter in zip(names, letters)]
+        return [self.pattern(c, "and", operands, self.timespan(c)), *again], shown
+
+    def near(self, c: VplCorrelation, names: list[str], letters: list[str], late: list[bool]) -> str:
+        """The rules by the times of what they saw, when one of them is a count that is only known as its window
+        ends: it comes after the events it is about, in a `temporal_ordered` too, and waits for them."""
+        span, ordered = c.seconds * 1000, c.rule.type == SigmaCorrelationType.TEMPORAL_ORDERED
+        operands: list[str] = []
+        known: list[int] = []
+        for i in sorted(range(len(names)), key=lambda i: late[i]):
+
+            def seen(j: int, time: str) -> str:
+                return ("" if j == i else f"{letters[j]}.") + (time if late[j] else "timestamp")
+
+            pairs = [(j, i) for j in known]
+            if not ordered and not late[i]:
+                # The first of a rule is the closest one in any order: only the count has to wait, with these tests too.
+                pairs = []
+            elif not ordered and not any(late[j] for j in known):
+                pairs = list(combinations([*known, i], 2))
+            tests = []
+            for j, k in map(sorted, pairs):
+                tests.append(f"{seen(k, 'first_seen')} - {seen(j, 'last_seen')} <= {span}")
+                before, after = seen(j, "first_seen"), seen(k, "last_seen")
+                tests.append(f"{before} <= {after}" if ordered else f"{before} - {after} <= {span}")
+            operands.append(f"{names[i]}{where_all(tests)} as {letters[i]}")
+            known.append(i)
+        longest = max(r.seconds for r, is_late in zip(c.rules, late) if is_late)
+        return self.pattern(c, "and", operands, f"{c.seconds + longest}s")
+
+    @staticmethod
+    def overlap(a: VplRule | VplCorrelation, b: VplRule | VplCorrelation) -> bool:
+        """Whether one event can match both rules."""
+        return a is not b and bool({*a.event_types} & {*b.event_types})
+
+    def pattern(self, c: VplCorrelation, word: str, steps: list[str], within: str) -> str:
+        name = self.named(f"{c.name}Pattern")
+        lines = [f"pattern {name} = {steps[0]}", *(f"{word} {step}" for step in steps[1:]), f"within {within}"]
+        self.write(*lines, *(["partition by key"] if c.keys else []))
+        return name
+
+    def shown(self, item: VplRule | VplCorrelation, taken: set[str]) -> dict[str, str]:
+        """What the alert of a temporal correlation says of the event of one rule."""
+        if isinstance(item, VplCorrelation):
+            return {}
+        fields = list(dict.fromkeys(context_fields(item.event_types) + item.fields))[:8]
+        return {unique(vpl_key(f"{item.name}_{f}"), taken, "_"): self.backend._field(f) for f in fields}
+
+    @staticmethod
+    def letters(c: VplCorrelation) -> list[str]:
+        return [chr(ord("a") + i) if i < 26 else f"e{i + 1}" for i in range(len(c.rules))]
+
+    @staticmethod
+    def timespan(c: VplCorrelation) -> str:
+        spec = c.rule.timespan.spec
+        return spec if re.fullmatch(r"\d+[smhd]", spec) else f"{c.seconds}s"
