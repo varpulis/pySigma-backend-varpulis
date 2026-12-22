@@ -251,6 +251,18 @@ REFUSED = {
         "    type: temporal\n" + TWO_RULES + "    timespan: 2m\n    condition:\n        gt: 2",
         "never holds",
     ),
+    "no rule": (
+        "    type: event_count\n    rules: []\n    timespan: 2m\n    condition:\n        gte: 2",
+        "refers to no rule",
+    ),
+    "a sum of two fields": (
+        "    type: value_sum\n" + ONE_RULE + "    timespan: 2m\n    condition:\n        field: [sent, received]\n        gte: 2",
+        "one `field`",
+    ),
+    "a percentile past 100": (
+        "    type: value_percentile\n" + ONE_RULE + "    timespan: 2m\n    condition:\n        field: sent\n        percentile: 101\n        gte: 2",
+        "0 to 100",
+    ),
 }
 
 
