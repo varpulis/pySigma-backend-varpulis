@@ -93,10 +93,25 @@ def test_regular_expressions_keep_their_text_and_flags():
     )
 
 
-@pytest.mark.parametrize("pattern", ["powershell(?!.*-nop)", "(?<=x)y", "(a)\\1"])
+PCRE_ONLY_PATTERNS = ["powershell(?!.*-nop)", "(?<=x)y", "(a)\\1"]
+
+
+@pytest.mark.parametrize("pattern", PCRE_ONLY_PATTERNS)
 def test_pcre_only_constructs_are_refused_with_the_reason(pattern):
-    with pytest.raises(SigmaError, match="does not support"):
+    # pySigma 2 rejects these already when loading the rule (default policy uses the RE2 engine),
+    # pySigma 1 leaves the check to the backend.
+    with pytest.raises(SigmaError, match="does not support|is invalid"):
         convert(rule(f"    sel:\n        CommandLine|re: '{pattern}'\n    condition: sel"))
+
+
+@pytest.mark.parametrize("pattern", PCRE_ONLY_PATTERNS)
+def test_pcre_only_constructs_are_refused_by_the_backend_with_a_permissive_policy(pattern):
+    # With a policy that accepts Python regular expressions the rule loads and the backend itself
+    # has to refuse constructs that Rust regex doesn't support.
+    profiles = pytest.importorskip("sigma.policy.profiles")
+    yaml_text = rule(f"    sel:\n        CommandLine|re: '{pattern}'\n    condition: sel")
+    with pytest.raises(SigmaError, match="does not support"):
+        VarpulisBackend().convert(SigmaCollection.from_yaml(yaml_text, policy=profiles.TrustedPolicy))
 
 
 def test_numbers_comparisons_null_and_existence():
