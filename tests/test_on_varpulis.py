@@ -394,6 +394,33 @@ def test_a_sum_and_an_event_near_it_are_told_when_the_window_of_the_sum_ends(tmp
     assert told(found, "rule", "Host") == [("10:18:19.999999999Z", "Exfiltration", "h")]
 
 
+@pytest.mark.parametrize(
+    "successes, when, which",
+    [
+        ([61], "10:05:59.999999999Z", 61),
+        ([1, 61], "10:05:59.999999999Z", 61),
+        ([*range(1, 41), 61], "10:05:59.999999999Z", 61),
+        ([1, 400], "10:06:40Z", 400),
+        ([1], None, None),
+        ([1, 700], None, None),
+    ],
+)
+def test_a_sum_between_two_rules_is_followed_by_the_event_that_comes_after_it(successes, when, which, tmp_path):
+    found = run(
+        [
+            FAIL,
+            NEW,
+            rule("Success", "ok", fields=["id"]),
+            correlation("Volume", "value_sum", ["Fail"], timespan="5m", condition={"field": "size", "gt": 100}),
+            correlation("Exfiltration", "temporal_ordered", ["NewProcess", "Volume", "Success"]),
+        ],
+        # The window of the sum opens at 60 s and ends at 360 s. The new process is at 0 s, and the ten minutes start there.
+        sorted([event(0, "new"), event(60, "fail", size=200), *(event(s, "ok", id=s) for s in successes)], key=lambda e: e["@timestamp"]),
+        tmp_path,
+    )
+    assert told(found, "rule", "Success_id") == ([(when, "Exfiltration", which)] if when else [])
+
+
 def test_a_correlation_reads_a_temporal_and_each_raises_its_alerts(tmp_path):
     found = run(
         [

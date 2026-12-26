@@ -1217,7 +1217,11 @@ class Program:
         span, ordered = c.seconds * 1000, c.rule.type == SigmaCorrelationType.TEMPORAL_ORDERED
         operands: list[str] = []
         known: list[int] = []
-        for i in sorted(range(len(names)), key=lambda i: late[i]):
+        # Each operand reads those before it, and waits for them. The events go first: the first one of a rule is the
+        # closest to a count that comes before them all, or after. In an order, a count can also stand between two
+        # rules: the first event of the second may be from before it, so from that count on each rule waits its turn.
+        between = next((i for i in range(len(names)) if ordered and late[i] and not all(late[:i])), len(names))
+        for i in [*sorted(range(between), key=lambda i: late[i]), *range(between, len(names))]:
 
             def seen(j: int, time: str) -> str:
                 return ("" if j == i else f"{letters[j]}.") + (time if late[j] else "timestamp")
