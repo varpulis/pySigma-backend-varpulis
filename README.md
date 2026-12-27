@@ -202,6 +202,13 @@ Everything is judged in the time the events carry.
 - **A window ends in the time of its log source**, which every event of that
   source moves. A count over rules of several log sources tells its result once
   each source it has heard from has gone past the end.
+- **Read the log sources in step.** Events are read as they arrive, and judged in
+  the time they carry. A `temporal_ordered` or a `temporal` over several log
+  sources can miss an alert when one of them is read well behind the others: by
+  more than the time between the events it looks for, or behind another event of
+  its first rule. A count waits for each source it has heard from; an event that
+  comes behind others of its own source, once its window has ended, is left out.
+  Hold back the sources that come early, or sort by time what they wrote.
 - **There is no window without an event.** `lt: 3` holds for a group with one
   or two events. A condition that never holds, such as `eq: 0`, is refused.
 - **An event without a value** (the field is missing, or null) for a field of
