@@ -50,7 +50,7 @@ def alerts(program: pathlib.Path, events: str) -> list[dict]:
 
 def test_the_file_name_rule_sees_psexec_and_misses_it_renamed(tmp_path):
     program = check(program_for("psexec.yml"), tmp_path)
-    assert [a["rule"] for a in alerts(program, "psexec_named.jsonl")] == ["PsExec Execution"]
+    assert [a["rule"] for a in alerts(program, "psexec_named.jsonl")] == ["Psexec Execution"]
     assert alerts(program, "lateral_movement.jsonl") == []
 
 

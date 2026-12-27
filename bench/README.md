@@ -7,10 +7,8 @@ then checks every alert against an independent Sigma engine, event by event.
 
 ## Results
 
-The rules, the alerts and their comparison with the reference engine are those of a run
-of 2026-12-22, with Varpulis at `d30ce16` and this backend at 0.4.0. The time and the memory
-are those of a run of 2026-09-23, with Varpulis at `9e92c0b` and this backend at 0.2.0. Both
-runs convert SigmaHQ at `16eb587` (2026-09-22).
+These are the figures of a run of 2026-12-27, with the published binary of Varpulis 0.12.0
+and this backend at 0.4.0, over SigmaHQ at `16eb587` (2026-09-22).
 
 | | |
 |---|---|
@@ -20,13 +18,13 @@ runs convert SigmaHQ at `16eb587` (2026-09-22).
 | Alerts | 2,834, from 82 rules, tagged with 41 ATT&CK techniques (59 technique and sub-technique IDs) |
 | Same alerts as the reference engine | 2,396 rules of 2,396, on the same events |
 | Too large for SQLite | 2 rules exceed SQLite's expression depth. Varpulis runs them, and they match nothing in this data |
-| Time | 22.8 s on one core of an Intel i7-6920HQ (a 2016 laptop CPU, under WSL2), of which about 5 s is reading and parsing the 387 MB of JSON |
+| Time | 25.7 s, 25.9 s and 32.8 s in three runs, on one core of an Intel i7-6920HQ (a 2016 laptop CPU, under WSL2). About 4.5 s of it is reading and parsing the 387 MB of JSON |
 
 The time covers 17.7 million rule evaluations. Every event is tested by every rule of its
 log source: a Security event by 145 rules, a registry value by 236, a process creation by
-1,185. That comes to about 1 µs per rule and event. `varpulis simulate` loads the whole file
-before it starts, so its 1.4 GB of memory is mostly the events; the 2,398 rules add about
-80 MB to it.
+1,185. That comes to about 1.2 µs per rule and event. `varpulis simulate` loads the whole
+file before it starts, so its 872 MiB of memory is mostly the events; the 2,398 rules add
+about 85 MiB to it.
 
 ## The reference engine
 
