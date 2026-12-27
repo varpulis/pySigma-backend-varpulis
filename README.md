@@ -25,9 +25,9 @@ sigma convert -t varpulis -f vejas rules/        # the same, bound to a NATS bus
 `pip install git+https://github.com/varpulis/pySigma-backend-varpulis` gives
 the latest commit instead of the release.
 
-The generated programs run on Varpulis `main`
-(`cargo install --git https://github.com/varpulis/varpulis varpulis-cli`) and on
-the releases after 0.11.0.
+The generated programs run on Varpulis 0.12.0 and later: `cargo install
+varpulis-cli`, or a binary from its
+[releases](https://github.com/varpulis/varpulis/releases).
 
 Of the 3 760 rules of the SigmaHQ repository (2026-09-22), 3 651 convert as they
 are and 107 more, which are keyword searches, with `-O keyword_field=message`.
@@ -45,30 +45,38 @@ September the run took 23 s on one core of a laptop.
 
 ## What a rule becomes
 
-The PsExec rule from SigmaHQ, reduced to its selection:
+[SigmaHQ's rule for PsExec](https://github.com/SigmaHQ/sigma/blob/master/rules/windows/process_creation/proc_creation_win_sysinternals_psexec_execution.yml)
+(by omkar72), without its description:
 
 ```yaml
-title: PsExec Execution
+title: Psexec Execution
+id: 730fc21b-eaff-474b-ad23-90fd265d4988
+tags:
+    - attack.execution
+    - attack.lateral-movement
+    - attack.t1569
+    - attack.t1021
 logsource:
     category: process_creation
     product: windows
 detection:
     selection:
-        - Image|endswith: ['\PsExec.exe', '\PsExec64.exe']
+        - Image|endswith: '\psexec.exe'
         - OriginalFileName: 'psexec.c'
     condition: selection
-level: high
+level: medium
 ```
 
 ```vpl
-# PsExec Execution
-stream PsExecExecution = SysmonProcessCreate
-    .where(ends_with(lower(Image), '\psexec.exe') or ends_with(lower(Image), '\psexec64.exe') or lower(OriginalFileName) == 'psexec.c')
+# Psexec Execution
+# sigma 730fc21b-eaff-474b-ad23-90fd265d4988 level medium
+stream PsexecExecution = SysmonProcessCreate
+    .where(ends_with(lower(Image), '\psexec.exe') or lower(OriginalFileName) == 'psexec.c')
     .emit(
-        rule: 'PsExec Execution',
+        rule: 'Psexec Execution',
         sigma_id: '730fc21b-eaff-474b-ad23-90fd265d4988',
-        level: 'high',
-        mitre: 'T1569.002,T1021.002',
+        level: 'medium',
+        mitre: 'T1569,T1021',
         Image: Image,
         OriginalFileName: OriginalFileName,
         Computer: Computer,
@@ -83,9 +91,10 @@ stream PsExecExecution = SysmonProcessCreate
 The fields after the rule's own are the ones an analyst needs to act on a
 process alert; one the event does not carry is left out of the alert.
 
-Rename `PsExec.exe` to `svcupdate.exe` and that rule goes quiet. The behaviour
-does not change though (an SMB connection, then a process that `services.exe`
-starts on the target), and that is a two-rule correlation:
+Rename `PsExec.exe` to `svcupdate.exe`, change the name in its PE header, and
+that rule goes quiet. The behaviour does not change though (an SMB connection,
+then a process that `services.exe` starts on the target), and that is a two-rule
+correlation:
 
 ```yaml
 correlation:
