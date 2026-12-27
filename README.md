@@ -40,8 +40,8 @@ What the programs catch is tested as well. In [`bench/`](bench/), the 2 398
 Windows rules that convert run as one program over the 196 081 events of the
 MITRE ATT&CK Evaluations APT29 round (day 1). They raise 2 834 alerts from 82
 rules, and for every rule these are the same events that an independent Sigma
-engine finds (pySigma's SQLite backend, the one Zircolite runs on). In
-September the run took 23 s on one core of a laptop.
+engine finds (pySigma's SQLite backend, the one Zircolite runs on). With
+Varpulis 0.12.0 the run took 26 s on one core of a laptop of 2016.
 
 ## What a rule becomes
 
