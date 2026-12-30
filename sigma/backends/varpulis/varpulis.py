@@ -5,7 +5,8 @@ A Sigma rule becomes a stream: the rule's condition in a `.where()`, and an
 correlation rule becomes what VPL has natively instead of a search pipeline:
 
 * `temporal_ordered` is a sequence, `A as a -> B where host == a.host as b`,
-  judged in the time the events carry (`.within()`);
+  judged in the time the events carry (`.within()`), with one match for each
+  event that ends one (`.latest()`);
 * `temporal` is the same in any order, `A as a and B as b`;
 * the counts (`event_count`, `value_count`, `value_sum`...) are an aggregate per
   group in windows of the timespan; one of at least N that a temporal rule reads
@@ -43,6 +44,7 @@ from sigma.correlations import (
     SigmaCorrelationType,
 )
 from sigma.exceptions import (
+    SigmaConfigurationError,
     SigmaConversionError,
     SigmaError,
     SigmaFeatureNotSupportedByBackendError,
@@ -512,6 +514,20 @@ class VarpulisBackend(TextQueryBackend):
     def __init__(self, processing_pipeline=None, collect_errors: bool = False, **backend_options: Any):
         super().__init__(processing_pipeline, collect_errors, **backend_options)
         self._current: VplRule | None = None
+        self.out_of_order = self._duration(backend_options.get("out_of_order", "1h"))
+
+    @staticmethod
+    def _duration(value: Any) -> str | None:
+        """The `out_of_order` option: how long what was read is kept for a log that is late, `None` for `0`."""
+        text = str(value)
+        if text == "0":
+            return None
+        if not re.fullmatch(r"[1-9][0-9]*(ms|s|m|h|d)", text):
+            raise SigmaConfigurationError(
+                f"-O out_of_order={text} is not accepted: give a duration, a whole number followed by "
+                "ms, s, m, h or d (30m, 1h, 4h), or 0 for no watermark"
+            )
+        return text
 
     def convert(self, rule_collection, output_format=None, correlation_method=None, callback=None):
         # pySigma resolves the references and sorts again; a list already in
@@ -1152,9 +1168,10 @@ class Program:
             other = " and ".join(f"value != e{k}.value" for k in range(1, n))
             steps.append(f"{counted} where {other} as e{n}" if distinct else counted)
         pattern = self.pattern(c, "->", steps, self.timespan(c))
-        # From the last event that has the first value on: an earlier one makes no closer group of values.
-        again = [f".not({counted} where value == e1.value)"] if distinct else []
-        return [pattern, *again, operation("select", self.keys_of(c, "e1.") or {"count": str(c.steps)})]
+        # Of the groups of values that one event completes, the one that began last. In a plain count, an event
+        # completes one group at most.
+        closest = [".latest()"] if distinct else []
+        return [pattern, *closest, *self.watermark(), operation("select", self.keys_of(c, "e1.") or {"count": str(c.steps)})]
 
     def sequence(self, c: VplCorrelation, taken: set[str]) -> tuple[list[str], dict[str, str]]:
         """The rules in their order, on their events as they are: one event takes one step."""
@@ -1177,17 +1194,8 @@ class Program:
         shared = [k for k, *others in zip(*keys) if set(others) <= {k} and ("." not in k or k[0] == "`")]
         lines = [steps[0], *(f"-> {step}" for step in steps[1:]), f".within({self.timespan(c)})"]
         lines += [f".partition_by({shared[0]})"] if shared else []
-        # From the last event of the first rule on: an earlier one makes no closer sequence.
-        first, second = c.rules[:2]
-        if first is not second:
-            tests = ["b.timestamp is null"] if len(c.rules) > 2 else []
-            if self.overlap(first, second):
-                # Unless it is the second step, in the group that second step has.
-                own = [f"{k} == a.{first_key}" for k, first_key in zip(keys[1], keys[0]) if k != first_key]
-                tests.append(f"not ({' and '.join([f'({second.where})', *own] if own else [second.where])})")
-            tests += [f"{k} == a.{k}" for k in keys[0]]
-            lines.append(f".not({self.reached[first]}{where_all(tests)})")
-        return lines, shown
+        # One match for each event that ends a sequence, the one that began last.
+        return [*lines, ".latest()", *self.watermark()], shown
 
     def together(self, c: VplCorrelation, taken: set[str]) -> tuple[list[str], dict[str, str]]:
         """The rules in any order. One event may stand for several of them."""
@@ -1200,16 +1208,11 @@ class Program:
             times = {"first_seen": "first_seen", "last_seen": "last_seen"} if late[i] else {}
             names.append(self.stream(f"{c.name}_{item.name}", self.events_of(c, i, {**fields, **times}, [])))
         if any(late):
-            return [self.near(c, names, letters, late)], shown
-        # From the last event of the rule that came first on: an earlier one makes no closer group.
-        again = []
-        for name, letter in zip(names, letters):
-            others = [o for o in letters if o != letter]
-            opened = [f"({o}.timestamp is null or {letter}.timestamp < {o}.timestamp)" for o in others]
-            test = " and ".join(opened) if len(others) > 1 else f"{others[0]}.timestamp is null"
-            again.append(f".not({name} where {test})")
+            # No `.latest()`: each event of the other rules has its alert.
+            return [self.near(c, names, letters, late), *self.watermark()], shown
         operands = [f"{name} as {letter}" for name, letter in zip(names, letters)]
-        return [self.pattern(c, "and", operands, self.timespan(c)), *again], shown
+        # One match for each event that ends a group, the one that began last.
+        return [self.pattern(c, "and", operands, self.timespan(c)), ".latest()", *self.watermark()], shown
 
     def near(self, c: VplCorrelation, names: list[str], letters: list[str], late: list[bool]) -> str:
         """The rules by the times of what they saw, when one of them is a count that is only known as its window
@@ -1241,6 +1244,11 @@ class Program:
             known.append(i)
         longest = max(r.seconds for r, is_late in zip(c.rules, late) if is_late)
         return self.pattern(c, "and", operands, f"{c.seconds + longest}s")
+
+    def watermark(self) -> list[str]:
+        """What a stream that reads a pattern keeps of it for a log that is late. It delays no alert."""
+        duration = self.backend.out_of_order
+        return [f".watermark(out_of_order: {duration})"] if duration else []
 
     @staticmethod
     def overlap(a: VplRule | VplCorrelation, b: VplRule | VplCorrelation) -> bool:

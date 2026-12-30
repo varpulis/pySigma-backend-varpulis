@@ -452,7 +452,7 @@ def test_a_correlation_reads_a_temporal_and_each_raises_its_alerts(tmp_path):
         ("temporal_ordered", "BA", []),
         ("temporal_ordered", "AABC", ["A2 B1 C1"]),
         ("temporal_ordered", "ABAC", ["A1 B1 C1"]),
-        ("temporal_ordered", "ABABC", ["A1 B1 C1", "A2 B2 C1"]),
+        ("temporal_ordered", "ABABC", ["A2 B2 C1"]),
         ("temporal", "AAB", ["A2 B1"]),
         ("temporal", "ABB", ["A1 B1"]),
         ("temporal", "ABA", ["A1 B1", "A2 B1"]),
