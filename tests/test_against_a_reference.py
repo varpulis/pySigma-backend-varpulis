@@ -217,7 +217,8 @@ def nanoseconds(text: str) -> int:
     return int(datetime.datetime.fromisoformat(whole + "+00:00").timestamp()) * 1000 * NS + int(rest.ljust(9, "0") or 0)
 
 
-@pytest.mark.parametrize("seed", range(300))
+# The last four are logs where an event ends several groups.
+@pytest.mark.parametrize("seed", [*range(300), 1344, 1671, 2530, 3019])
 def test_the_program_gives_the_alerts_of_the_reference(seed, tmp_path):
     rnd = random.Random(seed)
     documents, events = collection(rnd), log(rnd)
