@@ -25,7 +25,7 @@ sigma convert -t varpulis -f vejas rules/        # the same, bound to a NATS bus
 `pip install git+https://github.com/varpulis/pySigma-backend-varpulis` gives
 the latest commit instead of the release.
 
-The generated programs run on Varpulis 0.12.0 and later: `cargo install
+The generated programs run on Varpulis 0.13.0 and later: `cargo install
 varpulis-cli`, or a binary from its
 [releases](https://github.com/varpulis/varpulis/releases).
 
@@ -109,7 +109,8 @@ correlation:
 stream LateralMovementOverSMBJudgedOnBehaviour = SmbConnection as a
     -> ServiceChild as b
     .within(2m)
-    .not(SmbConnection)
+    .latest()
+    .watermark(out_of_order: 1h)
     .emit(
         rule: 'Lateral movement over SMB, judged on behaviour',
         level: 'critical',
@@ -120,8 +121,9 @@ stream LateralMovementOverSMBJudgedOnBehaviour = SmbConnection as a
     )
 ```
 
-The `.not()` ends a sequence when another SMB connection comes, so there is one
-alert, about the last connection before the process.
+`.latest()` gives one alert for a process, about the last connection before it.
+`.watermark()` is for [a log that is late](#when-a-correlation-alerts), and delays
+nothing.
 
 Both files are in [`tests/rules`](tests/rules), and
 [`tests/test_on_varpulis.py`](tests/test_on_varpulis.py) runs them through the
@@ -146,8 +148,8 @@ copy, the correlation catches the renamed copy across the two hosts.
 | `fieldref` (and with `startswith`, `endswith`, `contains`) | `F == G`, `contains(F, G)` |
 | a field name that is not an identifier (`cs-uri-query`) | `` `cs-uri-query` `` |
 | keywords (a value with no field), with `-O keyword_field=message` | `contains(lower(message), 'value')` |
-| `temporal_ordered` | a sequence `A as a -> B where g == a.g as b`, `.within(T)` |
-| `temporal` | a pattern `A as a and B as b within T partition by key`; with a `condition` on the number of rules (`gte: 2` of three), the distinct rules seen per group in a window of the timespan |
+| `temporal_ordered` | a sequence `A as a -> B where g == a.g as b`, `.within(T)`, `.latest()` |
+| `temporal` | a pattern `A as a and B as b within T partition by key`, read with `.latest()`; with a `condition` on the number of rules (`gte: 2` of three), the distinct rules seen per group in a window of the timespan |
 | `event_count`, `value_count` | `.partition_by(key).window(T).aggregate(count: count())`, or `count_distinct(value)` |
 | `value_sum`, `value_avg`, `value_median`, `value_percentile` | the same with `sum(value)`, `avg(value)`, `median(value)`, `percentile(value, 0.95)` |
 | an `event_count` or a `value_count` of at least N that a `temporal_ordered` or a `temporal` refers to | a sequence of N events |
@@ -202,13 +204,13 @@ Everything is judged in the time the events carry.
 - **A window ends in the time of its log source**, which every event of that
   source moves. A count over rules of several log sources tells its result once
   each source it has heard from has gone past the end.
-- **Read the log sources in step.** Events are read as they arrive, and judged in
-  the time they carry. A `temporal_ordered` or a `temporal` over several log
-  sources can miss an alert when one of them is read well behind the others: by
-  more than the time between the events it looks for, or behind another event of
-  its first rule. A count waits for each source it has heard from; an event that
-  comes behind others of its own source, once its window has ended, is left out.
-  Hold back the sources that come early, or sort by time what they wrote.
+- **A log may be late.** Events are judged in the time they carry, in whatever
+  order the logs are read. A `temporal_ordered` or a `temporal` still alerts when
+  a whole log source is read hours behind the others: with the event that was
+  missing, as soon as it is read. An event that comes behind others of its own
+  source, as from a laptop back online, counts for an hour; `-O out_of_order=4h`
+  makes that four. A count waits for each source it has heard from, and leaves out
+  an event that comes behind others of its own source once its window has ended.
 - **There is no window without an event.** `lt: 3` holds for a group with one
   or two events. A condition that never holds, such as `eq: 0`, is refused.
 - **An event without a value** (the field is missing, or null) for a field of
@@ -218,14 +220,13 @@ Everything is judged in the time the events carry.
 - **Groups and counts of values** take each value as the log writes it: the
   number `7` and the text `"7"` are two, and so are `Ana` and `ana`.
 - **A `temporal_ordered` starts from the last event of its first rule**: A, A, B
-  gives one alert. With three rules, A, B, A, B, C gives two, one for each A that
-  has its B.
+  gives one alert. With three rules, A, B, A, B, C gives one too, with the last A
+  and the B after it.
 - **A `temporal` tells each closest group of its rules**: A, B gives one alert,
-  and A, B, A gives two, since the second A is close to the same B.
+  and A, B, A gives two, since the second A is close to the same B. A, A, B gives
+  one, with the second A, and so does B, A, A, with the first.
 - **An event that matches several rules** counts once in a count, can stand for
-  several rules of a `temporal`, and takes one step of a `temporal_ordered`. In a
-  `temporal` of three rules, each event that matches two of them gives an alert of
-  its own when the third comes.
+  several rules of a `temporal`, and takes one step of a `temporal_ordered`.
 - **A count that is known when its window ends** is held against the first and
   the last event it counts: `temporal_ordered` asks that the other event is not
   before the first, and is within the timespan of the last.
@@ -236,6 +237,7 @@ Everything is judged in the time the events carry.
 |---|---|---|
 | `-O event_type=X` | from the log source | read every rule from event type `X` |
 | `-O keyword_field=F` | none | the field that holds the log line, where keywords are searched |
+| `-O out_of_order=4h` | `1h` | for how long a `temporal_ordered` or a `temporal` takes an event that comes behind others of its own log source; `0` for not at all |
 | `-O dots=flat` | `nested` | read `id.orig_h` as one flat key instead of a path into nested objects |
 | `-O subject_prefix=P` (`-f vejas`) | `logs` | event type `T` is read from the subject `P.T` |
 | `-O alert_subject=S` (`-f vejas`) | `alerts.sigma` | where alerts are published |
@@ -274,11 +276,17 @@ varpulis check rules.vpl
 varpulis simulate -p rules.vpl -e events.jsonl
 ```
 
-Each JSON line is one event. Sysmon lines (`EventID` and `Channel`) are typed
-automatically; anything else needs a `"type"` naming the event type the rule
-reads, and an `@timestamp`, since sequences and windows are judged in the time
-the events carry. For Windows event logs that means one type per channel,
-the way a shipper sends each channel to its own subject:
+Each JSON line is one event. The events of the Windows logs (`EventID` and
+`Channel`) need nothing more: each is read by the name that the rules give it.
+Anything else needs a `"type"` naming the event type the rule reads. An event
+also needs its time (`@timestamp`, or another of the
+[fields a time is read from](https://www.varpulis-cep.com/docs/language/syntax.html#the-time-of-an-event)),
+since sequences and windows are judged in the time the events carry.
+
+A rule on a Sysmon category reads that event by its own name
+(`SysmonProcessCreate`), and so does one on `service: sysmon` that tests the
+`EventID`. A rule on another log reads it whole, by the name of its channel.
+These are the names to give where a shipper sends each log to its own subject:
 
 | Channel | Event type |
 |---|---|
@@ -288,8 +296,7 @@ the way a shipper sends each channel to its own subject:
 | `Windows PowerShell` | `WindowsPowershellClassic` |
 | `Microsoft-Windows-WMI-Activity/Operational` | `WindowsWmi` |
 
-and so on, after the channel's Sigma service. [`bench/prep.py`](bench/prep.py)
-does exactly that to the APT29 dataset.
+and so on, after the channel's Sigma service.
 
 ## Development
 

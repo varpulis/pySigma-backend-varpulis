@@ -452,10 +452,11 @@ def test_a_correlation_reads_a_temporal_and_each_raises_its_alerts(tmp_path):
         ("temporal_ordered", "BA", []),
         ("temporal_ordered", "AABC", ["A2 B1 C1"]),
         ("temporal_ordered", "ABAC", ["A1 B1 C1"]),
-        ("temporal_ordered", "ABABC", ["A1 B1 C1", "A2 B2 C1"]),
+        ("temporal_ordered", "ABABC", ["A2 B2 C1"]),
         ("temporal", "AAB", ["A2 B1"]),
         ("temporal", "ABB", ["A1 B1"]),
         ("temporal", "ABA", ["A1 B1", "A2 B1"]),
+        ("temporal", "BAA", ["A1 B1"]),
         ("temporal", "ABABC", ["A2 B2 C1"]),
         ("temporal", "CBABC", ["A1 B1 C1", "A1 B2 C2"]),
     ],
@@ -466,6 +467,21 @@ def test_which_events_a_correlation_takes_from_a_burst(kind, log, groups, tmp_pa
     events = [event(i, a.lower(), User="ana", id=f"{a}{log[: i + 1].count(a)}") for i, a in enumerate(log)]
     found = run([*rules, correlation("Near", kind, names, ["User"])], events, tmp_path)
     assert [" ".join(a[f"{name}_id"] for name in names) for a in found] == groups
+
+
+@pytest.mark.parametrize("options, minutes, found", [({}, 50, 1), ({}, 80, 0), ({"out_of_order": "4h"}, 80, 1), ({"out_of_order": "0"}, 50, 0)])
+@pytest.mark.parametrize("kind", ["temporal_ordered", "temporal"])
+def test_an_event_behind_others_of_its_log_counts_for_as_long_as_asked(kind, options, minutes, found, tmp_path):
+    """A machine that was away sends what happened there, after what the others sent."""
+    rules = [rule("First", "first"), rule("Second", "second"), correlation("Near", kind, ["First", "Second"], ["User"])]
+    log = [event(0, "first", User="ana"), event(60 * minutes, "first", User="bob"), event(5, "second", User="ana")]
+    assert len(run(rules, log, tmp_path, **options)) == found
+
+
+def test_an_event_that_matches_two_rules_of_a_temporal_of_three_adds_no_alert(tmp_path):
+    rules = [rule("Wide", ["x", "y"]), rule("Narrow", "x"), rule("Third", "z"), correlation("Near", "temporal", ["Wide", "Narrow", "Third"])]
+    found = run(rules, [event(0, "x"), event(1, "x"), event(2, "z")], tmp_path)
+    assert told(found, "rule") == [("10:00:02Z", "Near")]
 
 
 @pytest.mark.parametrize("category, kind", [("registry_event", "SysmonRegistryValueSet"), ("process_creation", "SysmonProcessCreate")])

@@ -107,35 +107,41 @@ class Reference:
 
     @staticmethod
     def reached(c: dict, rows: list[tuple]):
-        """A count of at least N, at the event that reaches it: from each event on, N of them within the timespan."""
+        """A count of at least N, at the event that reaches it: from each event on, N of them within the timespan. An
+        event that reaches several counts tells one."""
         n = c["condition"].get("gte") or c["condition"]["gt"] + 1
+        ends = set()
         for i, (start, _, first, _) in enumerate(rows):
             seen = [first]
             for time, _, value, _ in rows[i + 1 :]:
-                if time - start > span(c) or (c["type"] == "value_count" and value == first):
-                    break  # too late, or a later event of the first value
+                if time - start > span(c):
+                    break
                 if c["type"] == "event_count" or value not in seen:
                     seen.append(value)
                     if len(seen) == n:
-                        yield time, {}
+                        ends.add(time)
                         break
+        return [(time, {}) for time in sorted(ends)]
 
     @staticmethod
     def nearest(c: dict, rows: list[tuple]):
-        """The shortest stretches that hold an event of each rule, in their order for a `temporal_ordered`."""
+        """For each event that ends a group (an event of each rule within the timespan, in their order for a
+        `temporal_ordered`), the closest group that ends there: the one that began last."""
         rules, ordered = c["rules"], c["type"] == "temporal_ordered"
+        closest = {}  # By the time of the last event; a group that begins later replaces one that began earlier.
         for i, (start, first, _, id) in enumerate(rows):
             if ordered and first != rules[0]:
                 continue
             ids = {first: id}
             for time, rule, _, id in rows[i + 1 :]:
-                if time - start > span(c) or (rule == first and (not ordered or len(ids) == 1)):
-                    break  # too late, or a later event of the first rule: the stretch from there is shorter
+                if time - start > span(c):
+                    break
                 if rule == rules[len(ids)] if ordered else rule not in ids:
                     ids[rule] = id
                 if len(ids) == len(rules):
-                    yield time, {f"{rule}_id": id for rule, id in ids.items() if id is not None}
+                    closest[time] = {f"{rule}_id": id for rule, id in ids.items() if id is not None}
                     break
+        return sorted(closest.items())
 
 
 def collection(rnd: random.Random) -> list[dict]:
@@ -211,7 +217,8 @@ def nanoseconds(text: str) -> int:
     return int(datetime.datetime.fromisoformat(whole + "+00:00").timestamp()) * 1000 * NS + int(rest.ljust(9, "0") or 0)
 
 
-@pytest.mark.parametrize("seed", range(300))
+# The last four are logs where an event ends several groups.
+@pytest.mark.parametrize("seed", [*range(300), 1344, 1671, 2530, 3019])
 def test_the_program_gives_the_alerts_of_the_reference(seed, tmp_path):
     rnd = random.Random(seed)
     documents, events = collection(rnd), log(rnd)

@@ -2,7 +2,7 @@
 
 import pytest
 from sigma.collection import SigmaCollection
-from sigma.exceptions import SigmaError
+from sigma.exceptions import SigmaConfigurationError, SigmaError
 
 from sigma.backends.varpulis import VarpulisBackend
 
@@ -33,8 +33,8 @@ detection:
 """
 
 
-def convert(*parts: str) -> str:
-    return VarpulisBackend().convert(SigmaCollection.from_yaml(BASE + "".join(parts)))
+def convert(*parts: str, output_format: str = "default", **options: str) -> str:
+    return VarpulisBackend(**options).convert(SigmaCollection.from_yaml(BASE + "".join(parts)), output_format)
 
 
 def correlation(body: str, title: str = "Correlated") -> str:
@@ -56,11 +56,12 @@ def test_temporal_ordered_is_a_sequence_within_the_timespan():
     program = convert(
         correlation("    type: temporal_ordered\n" + TWO_RULES + "    group-by:\n        - Computer\n    timespan: 2m")
     )
-    # From the last SMB connection: an earlier one makes no closer sequence.
+    # One match per process, with the last SMB connection before it.
     assert (
         "stream Correlated = SmbConnection where Computer is not null as a\n"
         "    -> ServiceChild where Computer == a.Computer as b\n"
-        "    .within(2m)\n    .partition_by(Computer)\n    .not(SmbConnection where Computer == a.Computer)\n"
+        "    .within(2m)\n    .partition_by(Computer)\n    .latest()\n"
+        "    .watermark(out_of_order: 1h)\n    .emit("
     ) in program
     assert "Computer: a.Computer" in program
     # The referenced rules are filters the sequence reads, not alerts of
@@ -90,8 +91,7 @@ def test_temporal_is_the_rules_in_any_order():
         "    within 10m\n    partition by key\n"
     ) in program
     assert (
-        "stream Correlated = CorrelatedPattern\n    .not(Correlated_SmbConnection where b.timestamp is null)\n"
-        "    .not(Correlated_ServiceChild where a.timestamp is null)\n    .emit("
+        "stream Correlated = CorrelatedPattern\n    .latest()\n    .watermark(out_of_order: 1h)\n    .emit("
     ) in program
     assert "Computer: a.key," in program
 
@@ -193,9 +193,9 @@ def test_a_count_of_at_least_n_is_told_to_a_sequence_at_the_nth_event():
     program = convert(correlation(inner, "Inner"), OUTER)
     assert (
         "pattern InnerPattern = SmbConnection as e1\n    -> SmbConnection\n    -> SmbConnection\n    within 30s\n\n"
-        "stream Inner = InnerPattern\n    .select(count: 3)\n"
+        "stream Inner = InnerPattern\n    .watermark(out_of_order: 1h)\n    .select(count: 3)\n"
     ) in program
-    assert "stream Outer = Inner as a\n    -> ServiceChild as b\n    .within(2m)\n    .not(Inner)\n" in program
+    assert "stream Outer = Inner as a\n    -> ServiceChild as b\n    .within(2m)\n    .latest()\n    .watermark(out_of_order: 1h)\n" in program
 
 
 def test_a_count_of_values_is_told_to_a_sequence_at_the_nth_value():
@@ -204,7 +204,7 @@ def test_a_count_of_values_is_told_to_a_sequence_at_the_nth_value():
     assert (
         "pattern InnerPattern = InnerCounted as e1\n    -> InnerCounted where value != e1.value as e2\n"
         "    -> InnerCounted where value != e1.value and value != e2.value as e3\n    within 30s\n\n"
-        "stream Inner = InnerPattern\n    .not(InnerCounted where value == e1.value)\n"
+        "stream Inner = InnerPattern\n    .latest()\n    .watermark(out_of_order: 1h)\n    .select("
     ) in program
 
 
@@ -277,3 +277,29 @@ def test_a_field_that_a_correlation_does_not_give_is_refused():
     outer = "    type: event_count\n    rules:\n        - inner\n    group-by:\n        - User\n    timespan: 1h\n    condition:\n        gte: 2"
     with pytest.raises(SigmaError, match="'User' of 'inner'"):
         convert(correlation(inner, "Inner"), correlation(outer, "Outer"))
+
+
+#: A sequence, a group, a count of values and a near, each read by a correlation or alone.
+EVERY_KIND = [
+    correlation("    type: temporal_ordered\n" + TWO_RULES + "    timespan: 2m", "InOrder"),
+    correlation("    type: temporal\n" + TWO_RULES + "    timespan: 2m", "AnyOrder"),
+    correlation("    type: value_count\n" + ONE_RULE + "    timespan: 30s\n    condition:\n        field: DestinationIp\n        gt: 2", "Inner"),
+    OUTER,
+]
+
+
+@pytest.mark.parametrize("output_format", ["default", "vejas"])
+@pytest.mark.parametrize("options, duration", [({}, "1h"), ({"out_of_order": "30m"}, "30m"), ({"out_of_order": "4h"}, "4h"), ({"out_of_order": "0"}, None)])
+def test_every_stream_that_reads_a_pattern_keeps_it_for_a_late_log_as_long_as_asked(output_format, options, duration):
+    program = convert(*EVERY_KIND, output_format=output_format, **options)
+    # InOrder and Outer are sequences; AnyOrder and Inner read a pattern.
+    assert program.count(".latest()") == 4
+    assert program.count(".watermark(") == (4 if duration else 0)
+    assert program.count(f".watermark(out_of_order: {duration})") == (4 if duration else 0)
+    assert ".not(" not in program
+
+
+@pytest.mark.parametrize("value", ["", "1", "0s", "-1h", "1.5h", "1w", "1h30m", "1 h", "one hour", ["1h", "2h"]])
+def test_an_out_of_order_that_is_not_a_duration_is_refused(value):
+    with pytest.raises(SigmaConfigurationError, match="give a duration.*30m, 1h, 4h.*or 0 for no watermark"):
+        VarpulisBackend(out_of_order=value)
