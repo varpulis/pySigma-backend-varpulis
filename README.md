@@ -276,11 +276,17 @@ varpulis check rules.vpl
 varpulis simulate -p rules.vpl -e events.jsonl
 ```
 
-Each JSON line is one event. Sysmon lines (`EventID` and `Channel`) are typed
-automatically; anything else needs a `"type"` naming the event type the rule
-reads, and an `@timestamp`, since sequences and windows are judged in the time
-the events carry. For Windows event logs that means one type per channel,
-the way a shipper sends each channel to its own subject:
+Each JSON line is one event. The events of the Windows logs (`EventID` and
+`Channel`) need nothing more: each is read by the name that the rules give it.
+Anything else needs a `"type"` naming the event type the rule reads. An event
+also needs its time (`@timestamp`, or another of the
+[fields a time is read from](https://www.varpulis-cep.com/docs/language/syntax.html#the-time-of-an-event)),
+since sequences and windows are judged in the time the events carry.
+
+A rule on a Sysmon category reads that event by its own name
+(`SysmonProcessCreate`), and so does one on `service: sysmon` that tests the
+`EventID`. A rule on another log reads it whole, by the name of its channel.
+These are the names to give where a shipper sends each log to its own subject:
 
 | Channel | Event type |
 |---|---|
@@ -290,8 +296,7 @@ the way a shipper sends each channel to its own subject:
 | `Windows PowerShell` | `WindowsPowershellClassic` |
 | `Microsoft-Windows-WMI-Activity/Operational` | `WindowsWmi` |
 
-and so on, after the channel's Sigma service. [`bench/prep.py`](bench/prep.py)
-does exactly that to the APT29 dataset.
+and so on, after the channel's Sigma service.
 
 ## Development
 

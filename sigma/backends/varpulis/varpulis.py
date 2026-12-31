@@ -106,6 +106,26 @@ SYSMON_EVENT_TYPES: dict[str, str | tuple[str, ...]] = {
     "sysmon_error": "Sysmon255",
 }
 
+#: The name of each Sysmon event by its `EventID`; one that is not here is
+#: `Sysmon` and its number.
+SYSMON_EVENT_NAMES: dict[int, str] = {
+    1: "SysmonProcessCreate",
+    2: "SysmonFileCreateTime",
+    3: "SysmonNetworkConnect",
+    5: "SysmonProcessTerminate",
+    7: "SysmonImageLoad",
+    8: "SysmonCreateRemoteThread",
+    10: "SysmonProcessAccess",
+    11: "SysmonFileCreate",
+    12: "SysmonRegistryAddDel",
+    13: "SysmonRegistryValueSet",
+    15: "SysmonFileCreateStreamHash",
+    17: "SysmonPipeCreated",
+    18: "SysmonPipeConnected",
+    22: "SysmonDnsQuery",
+    23: "SysmonFileDelete",
+}
+
 #: Windows categories that are one event of a channel, as the Sigma taxonomy
 #: defines them: the rule reads the channel's event type (`ps_script` reads
 #: `WindowsPowershell`, the type of every line of that channel) and tests the
@@ -160,19 +180,49 @@ def camel(*words: str | None) -> str:
     return name
 
 
+def event_ids(item: Any) -> frozenset[int] | None:
+    """The `EventID`s that a condition lets through, or None when it does not
+    say: one of another field, a negation, an `or` that has one of these."""
+    if isinstance(item, ConditionFieldEqualsValueExpression):
+        if item.field == "EventID" and isinstance(item.value, SigmaNumber):
+            number = item.value.number
+            return frozenset([int(number)]) if number == int(number) else None
+        return None
+    if isinstance(item, (ConditionAND, ConditionOR)):
+        ids = [event_ids(arg) for arg in item.args]
+        said = [each for each in ids if each is not None]
+        if isinstance(item, ConditionAND):
+            return frozenset.intersection(*said) if said else None
+        return frozenset.union(*said) if said and len(said) == len(ids) else None
+    return None
+
+
+def sysmon_event_types(rule: SigmaRule) -> list[str]:
+    """The events that a rule on the Sysmon log reads, by their own names, or
+    the log's name when its conditions do not say which."""
+    ids = [event_ids(condition.parsed) for condition in rule.detection.parsed_condition]
+    said = [each for each in ids if each]
+    if not said or len(said) < len(ids):
+        return ["WindowsSysmon"]
+    return [SYSMON_EVENT_NAMES.get(i, f"Sysmon{i}") for i in sorted(frozenset.union(*said))]
+
+
 def event_types_for(rule: SigmaRule | None) -> list[str]:
     """The VPL event types a rule's log source is read from.
 
     Windows categories are Sysmon's (the names `varpulis simulate` gives Sysmon
     JSON lines), several of them for a category that covers several Sysmon
-    events; the PowerShell categories are their channel. Anything else is the
-    log source in CamelCase, product first: `windows`/`security` is
+    events; the PowerShell categories are their channel. A rule on the Sysmon
+    log (`service: sysmon`) reads the events that its `EventID`s name. Anything
+    else is the log source in CamelCase, product first: `windows`/`security` is
     `WindowsSecurity`, `linux`/`process_creation` is `LinuxProcessCreation`,
     `proxy` is `Proxy`.
     """
     if rule is None:
         return ["Event"]
     ls = rule.logsource
+    if ls.product == "windows" and ls.service == "sysmon" and not ls.category:
+        return sysmon_event_types(rule)
     if ls.product == "windows" and not ls.service:
         if ls.category in SYSMON_EVENT_TYPES:
             types = SYSMON_EVENT_TYPES[ls.category]
@@ -971,7 +1021,8 @@ class Program:
                 lines = [f"merge({', '.join(self.sources[t] for t in types)})"]
                 shared = sum(r.event_types == rule.event_types for r in self.rules) > 1
                 logs = rule.rule.logsource
-                self.merged[types] = self.stream(camel(logs.product, logs.category), lines) if shared else lines[0]
+                name = camel(logs.product, logs.category or f"{logs.service}-events")
+                self.merged[types] = self.stream(name, lines) if shared else lines[0]
 
     def text(self) -> str:
         for item in (*self.rules, *self.correlations):

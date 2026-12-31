@@ -44,15 +44,14 @@ it follow the Sigma specification, and they are the only three:
 - A boolean is compared as a text. SQL's `true` is the number 1, and Sysmon logs the text
   `true`, so `Initiated: true` would find none of its events: ten alerts, on one rule.
 
-## Routing the events
+## The events
 
-A log shipper sends each Windows channel to its own subject, and each subject is one event
-type. `prep.py` does that routing for this file: every channel gets the event type the
-backend reads for its Sigma service (`Security` is `WindowsSecurity`,
-`Microsoft-Windows-PowerShell/Operational` is `WindowsPowershell`, and so on). Sysmon lines
-are left alone, because the engine types them by EventID. Each line also gets its number
-`_n`, and `rules_n.vpl` adds `_n` to every alert. That is how an alert is matched to the
-event that raised it.
+The file is read as it was recorded. The engine names a Sysmon event by its `EventID`
+(`SysmonProcessCreate`), and an event of another log by its channel, the way the backend
+names it for its Sigma service (`Security` is `WindowsSecurity`,
+`Microsoft-Windows-PowerShell/Operational` is `WindowsPowershell`, and so on). `prep.py`
+only gives each line its number `_n`, and `rules_n.vpl` adds `_n` to every alert. That is
+how an alert is matched to the event that raised it.
 
 ## Running it
 

@@ -7,6 +7,7 @@ from sigma.collection import SigmaCollection
 from sigma.exceptions import SigmaError
 
 from sigma.backends.varpulis import VarpulisBackend
+from sigma.backends.varpulis.varpulis import SYSMON_EVENT_NAMES, SYSMON_EVENT_TYPES
 
 
 def convert(yaml_text: str, **options) -> str:
@@ -302,6 +303,59 @@ def test_dots_read_nested_objects():
 def test_event_type_follows_the_log_source(logsource, event_type):
     program = convert(rule("    sel:\n        Image: x\n    condition: sel", logsource))
     assert f"stream TestRule = {event_type}\n" in program
+
+
+@pytest.mark.parametrize(
+    "detection, event_type",
+    [
+        ("    sel:\n        EventID: 29\n    condition: sel", "Sysmon29"),
+        ("    sel:\n        EventID: 1\n        Image: x\n    condition: sel", "SysmonProcessCreate"),
+        (
+            "    sel:\n        EventID:\n            - 27\n            - 3\n    flt:\n        Image: x\n    condition: sel and not flt",
+            "merge(SysmonNetworkConnect, Sysmon27)",
+        ),
+        (
+            "    one:\n        EventID: 16\n    two:\n        EventID: 4\n        State: x\n    condition: 1 of them",
+            "merge(Sysmon4, Sysmon16)",
+        ),
+        # What the condition does not hold to an event reads the whole log.
+        ("    sel:\n        Image: x\n    condition: sel", "WindowsSysmon"),
+        ("    sel:\n        EventID: 1\n    condition: not sel", "WindowsSysmon"),
+        ("    one:\n        EventID: 1\n    two:\n        Image: x\n    condition: one or two", "WindowsSysmon"),
+        ("    sel:\n        EventID|gte: 25\n    condition: sel", "WindowsSysmon"),
+        # Two of them on one event: the rule never matches, and says so itself.
+        ("    one:\n        EventID: 1\n    two:\n        EventID: 3\n    condition: one and two", "WindowsSysmon"),
+        # Each of its conditions counts.
+        (
+            "    one:\n        EventID: 1\n    two:\n        EventID: 3\n    condition:\n        - one\n        - two",
+            "merge(SysmonProcessCreate, SysmonNetworkConnect)",
+        ),
+        (
+            "    one:\n        EventID: 1\n    two:\n        Image: x\n    condition:\n        - one\n        - two",
+            "WindowsSysmon",
+        ),
+    ],
+)
+def test_a_rule_on_the_sysmon_log_reads_the_events_it_names(detection, event_type):
+    program = convert(rule(detection, "product: windows\n    service: sysmon"))
+    assert f"stream TestRule = {event_type}\n" in program
+
+
+def test_rules_on_the_same_events_of_the_sysmon_log_read_them_as_one_stream():
+    one, two = (
+        rule(f"    sel:\n        EventID:\n            - 4\n            - 16\n        State: {x}\n    condition: sel", logs)
+        for x in "xy"
+        for logs in ["product: windows\n    service: sysmon"]
+    )
+    program = convert(one + "---" + two.replace("Test rule", "Other rule").replace("0001", "0002"))
+    assert "stream WindowsSysmonEvents = merge(Sysmon4, Sysmon16)\n" in program
+    assert "stream TestRule = WindowsSysmonEvents\n" in program
+    assert "stream OtherRule = WindowsSysmonEvents\n" in program
+
+
+def test_the_names_of_the_sysmon_events_are_those_of_the_categories():
+    named = {t for types in SYSMON_EVENT_TYPES.values() for t in ([types] if isinstance(types, str) else types)}
+    assert set(SYSMON_EVENT_NAMES.values()) == {t for t in named if not re.fullmatch(r"Sysmon\d+", t)}
 
 
 def test_a_powershell_category_is_its_channel_and_event_id():
